@@ -6,7 +6,7 @@ set -e
 cd "$(dirname "$0")/.."
 
 VERSION="${VERSION:-0.1.0}"
-MAINTAINER="${DEB_MAINTAINER:-cpzdb <noreply@example.com>}"
+MAINTAINER="${DEB_MAINTAINER:-cpzdb <minoru.inachi@gmail.com>}"
 BIN=dist/cpzdb
 
 if [ ! -x "$BIN" ]; then
@@ -43,7 +43,7 @@ Architecture: arm64
 Maintainer: $MAINTAINER
 Section: APPLaunch
 Priority: optional
-Description: HP 200LX style card database for M5Stack CardputerZero
+Description: Card database for M5Stack CardputerZero
  User defined fields, list and card views, views with sort and filter,
  find, notes, smart clips and CSV import/export.
 CONTROL
