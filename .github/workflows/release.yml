@@ -1,0 +1,143 @@
+name: Release
+
+run-name: Release ${{ inputs.tag || github.ref_name }}
+
+# Builds the CardputerZero (aarch64) package and publishes it as a GitHub Release.
+#
+# - Pushing a tag vX.Y.Z builds that tag and creates release vX.Y.Z.
+# - Run it by hand (Actions > Release > Run workflow) with an existing tag, for
+#   tags pushed before this workflow existed (v0.1.0) or to retry a release.
+#
+# The deb version comes from the tag (v0.1.0 -> cpzdb_0.1.0-1_arm64.deb).
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to release (for example v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  # cpzdb needs the fcitx5 IME support in cp0_lvgl, which is on this branch of
+  # the launcher fork. Pinned so a release always builds against the same SDK.
+  LAUNCHER_REPO: MinoruInachi/launcher
+  LAUNCHER_REF: 034424337bb2ffc9b111335b60dd4f4692d90534  # feature/jpinput
+
+jobs:
+  build:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+    - name: Resolve tag and version
+      id: version
+      shell: bash
+      env:
+        TAG: ${{ inputs.tag || github.ref_name }}
+      run: |
+        set -euo pipefail
+        if [[ ! "${TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+          echo "::error::Tag must look like vX.Y.Z, got: ${TAG}" >&2
+          exit 1
+        fi
+        echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+        echo "version=${TAG#v}" >> "${GITHUB_OUTPUT}"
+
+    # Same layout as a local checkout: the SConstruct finds the SDK in ../launcher.
+    - name: Check out cpzdb
+      uses: actions/checkout@v4
+      with:
+        ref: refs/tags/${{ steps.version.outputs.tag }}
+        path: cpzdb
+        persist-credentials: false
+
+    - name: Check out launcher SDK
+      uses: actions/checkout@v4
+      with:
+        repository: ${{ env.LAUNCHER_REPO }}
+        ref: ${{ env.LAUNCHER_REF }}
+        path: launcher
+        persist-credentials: false
+
+    - name: Initialize SDK submodule
+      working-directory: launcher
+      run: git submodule update --init --depth=1 SDK
+
+    - name: Install cross-compilation toolchain
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+          dpkg-dev file libfreetype-dev libpng-dev
+
+    - name: Install Python build dependencies
+      run: pip install scons parse requests tqdm
+
+    - name: Read SDK BSP version
+      id: sdk
+      run: echo "ver=$(tr -d '[:space:]' < launcher/ext_components/cp0_lvgl/sdk_version.txt)" >> "$GITHUB_OUTPUT"
+
+    - name: Cache SDK BSP static_lib
+      uses: actions/cache@v4
+      with:
+        path: launcher/SDK/github_source/static_lib_${{ steps.sdk.outputs.ver }}
+        key: sdk-bsp-${{ steps.sdk.outputs.ver }}
+
+    - name: Run unit tests
+      working-directory: cpzdb
+      run: tests/run_tests.sh
+
+    - name: Build (cross-compile aarch64)
+      working-directory: cpzdb
+      env:
+        CONFIG_DEFAULT_FILE: linux_cross_cp0_config_defaults.mk
+        # Let the SDK download its sources (lvgl, BSP, ...) without asking.
+        CONFIG_REPO_AUTOMATION: y
+      run: scons -j"$(nproc)"
+
+    - name: Make deb
+      working-directory: cpzdb
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+      run: scripts/make_deb.sh
+
+    - name: Publish GitHub Release
+      working-directory: cpzdb
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ steps.version.outputs.tag }}
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        set -euo pipefail
+        deb="cpzdb_${VERSION}-1_arm64.deb"
+        sha256sum "${deb}" > "${deb}.sha256"
+        if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+          # Re-run: replace the assets, keep the release notes.
+          gh release upload "${TAG}" "${deb}" "${deb}.sha256" --clobber --repo "${GITHUB_REPOSITORY}"
+        else
+          cat > notes.md <<EOF
+        Card database for M5Stack CardputerZero.
+
+        Install on the device:
+
+        \`\`\`sh
+        sudo dpkg -i ${deb}
+        \`\`\`
+
+        It appears in the launcher as "CPZDB". Data is stored in \`~/cpzdb/\`.
+        EOF
+          gh release create "${TAG}" "${deb}" "${deb}.sha256" \
+            --repo "${GITHUB_REPOSITORY}" --verify-tag \
+            --title "cpzdb ${VERSION}" --notes-file notes.md
+        fi
