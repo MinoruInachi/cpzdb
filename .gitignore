@@ -1,0 +1,5 @@
+build/
+dist/
+*.deb
+debian-*/
+tests/build/

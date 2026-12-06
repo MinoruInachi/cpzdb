@@ -1,0 +1,178 @@
+# cpzdb — Card Database for M5Stack CardputerZero
+
+A card database app for the M5Stack CardputerZero.
+Start it from the CardputerZero launcher (APPLaunch) as "CPZDB".
+
+## Features
+
+| Feature | How |
+|---|---|
+| Design your own form (add, delete, reorder and rename fields) | Field design screen (`G`) |
+| Free placement of fields on the form, fixed text, boxes and lines | Form layout screen (`L` on the design screen, or the menu) |
+| Field types | Text / Number / Date / Time / Check / Radio / Category / Note |
+| List view and card (form) view | `Enter` in the list; `Esc` / `Tab` on the card |
+| Multiple views (columns, 3 sort keys, filter) | Select view `V`, edit `E`, switch with number keys |
+| SMART filters | `[Author] = Jack* AND NOT [Read]` etc. (see below) |
+| Find (F2 Find) and find next | `S` / `N` |
+| Notes (long text per record) | Note field with a multi-line editor |
+| Categories (multiple choice from a list) | Pick with `Space`, confirm with `Enter` |
+| Smart clips (format a record) | Run with `L`, append to clip.txt with `W`, export the whole view with `A` |
+| Add, duplicate and delete records | `A` / `P` / `D` |
+| Exchange with other formats | CSV import (new database / append) and export (view / all fields) |
+| Multiple database files | File list (`O`): create, open, delete |
+
+The interface (menus, help, messages, type names, etc.) is in English. Data (field names and
+values) is shown exactly as entered.
+
+On first launch the app creates an English sample database, "Books" (8 public-domain classics).
+
+## Keys
+
+As is customary on the CardputerZero, `F` `X` `Z` `C` act as ↑ ↓ ← →
+(they type normal letters while you are entering text). Press `H` at any time for help.
+
+**List**
+
+| Key | Action |
+|---|---|
+| ↑↓ | Select record |
+| ←→ | Scroll columns left / right |
+| Enter / Tab | Card view |
+| 1–9 | Switch view |
+| A / P / D | Add / duplicate / delete |
+| S / N | Find / find next |
+| V / E | Select / edit view |
+| G | Field design |
+| L | Smart clip |
+| M | Menu (CSV, rename, etc.) |
+| O | File list |
+| Esc | Go to the file list (Esc in the file list quits) |
+| Q | Quit |
+
+**Card**
+
+| Key | Action |
+|---|---|
+| ↑↓ | Select field |
+| ←→ | Previous / next record |
+| Enter | Edit the field (notes open a full-screen editor; Esc to confirm) |
+| Space | Toggle a check / cycle a radio |
+| Esc / Tab | Back to the list |
+
+**Form layout** (`L` on the field design screen, or "Form layout" in the menu)
+
+Fields can be placed anywhere on the card. Positions use a grid of one half-width character
+by one row; the form is 53 characters wide and up to 60 rows tall (whatever does not fit on
+screen scrolls vertically on the card).
+
+| Key | Action |
+|---|---|
+| Arrows | Move the selected item |
+| `-` / `=` (Shift+←→) | Change width (value box, box, horizontal line) |
+| `[` / `]` | Change the label (field name) width; 0 means no label |
+| `,` / `.` (Shift+↑↓) | Change height (note box, box, vertical line) |
+| N / Tab, P | Select next / previous item |
+| Enter | Set width, height and position numerically; add or delete items, etc. |
+| T | Place fixed text (headings, separators) |
+| B | Place a box (around the selected item) |
+| L | Place a line (horizontal below the selected item, vertical to its right) |
+| D | Delete fixed text, a box or a line |
+| R | Reset to automatic layout (one column) |
+| Esc | Back |
+
+Boxes are drawn on the outer edge of grid cells, horizontal lines through the vertical middle
+of a row, and vertical lines through the horizontal middle of a column. Because a box is drawn
+over the edges of the fields, to surround an item give the box the same rows as the item and
+one extra character on each side (a box placed with `B` gets exactly that size).
+
+Once you move anything, the database uses a free layout, and ↑↓ on the card and the order of
+new-record entry follow the form from top to bottom, left to right. The sample Books database
+uses a free-layout form.
+
+Adding a record with `A` starts "new entry" mode: Enter moves to the next field (Esc ends it).
+On keyboards with function keys you can also use F1 help, F2 find, F3 add, F4 card/list,
+F5 clip, F6 view, F7 note, F8 delete, F9 design, F10 menu.
+
+## Input rules
+
+- Date: `2026-12-31` `2026/12/31` `12/31` `20261231` `2026年12月31日` `today` `+7` `-1`
+- Time: `13:30` `1330` `1:30pm` `15時20分` `now`
+- Number: `1,234.5` (full-width digits are accepted). The number of decimals can be set in the field settings.
+- Check: toggle with `Space` (`y` / `n` also work)
+- Category: select several candidates with `Space`. "Type in…" accepts free input separated by `;`.
+
+## View filters
+
+```
+[Author] = Jack*          wildcards * ? (case-insensitive)
+[Price] >= 1000           numbers, dates and times compare by type
+[Published] < 1900-01-01  dates can use today ([Due] <= today)
+[Genre] = Poetry          a category matches if any of its values matches
+[Title] : island          : means "contains"
+[Read]                    checked (value is not empty)
+dog                       some field contains "dog"
+NOT ... / AND / OR / ( )  ! & | also work; words side by side mean AND
+```
+
+## Smart clips
+
+`[field name]` in the template is replaced with the record's value (`[today]` is today's date).
+
+```
+[Author]. [Title] ([Published])
+Genre: [Genre]  Price: [Price]
+```
+
+## Where data is stored
+
+Data is stored in `~/cpzdb/` (change it with the `CPZDB_DIR` environment variable).
+
+- `*.cdb` … the databases (UTF-8 JSON), saved automatically on every change.
+- `*.csv` … CSV import sources / export targets (UTF-8 with BOM, CRLF)
+- `clip.txt` … smart clip output
+
+CSV import treats the first line as headers and fills fields with the same names.
+For new fields, the type is guessed from the contents: date / number / note (contains line breaks) / text.
+
+## Building
+
+Uses the [CardputerZero launcher](https://github.com/CardputerZero/launcher) repository
+(SDK and cp0_lvgl). By default it looks in `../launcher`; if it is elsewhere, set
+`CPZDB_LAUNCHER_ROOT`. See the launcher README for required packages.
+
+```sh
+# SDL2 simulator on a PC
+CONFIG_DEFAULT_FILE=linux_sdl2_config_defaults.mk scons -j8
+cd dist && ./cpzdb
+
+# Cross build for CardputerZero (needs aarch64-linux-gnu-g++)
+CONFIG_DEFAULT_FILE=linux_cross_cp0_config_defaults.mk scons -j8
+scripts/make_deb.sh                      # => cpzdb_0.1.0-1_arm64.deb
+scripts/deploy.sh pi@<device IP>         # copy and dpkg -i
+
+# Building on the CardputerZero itself (untested)
+scons -j4                                 # uses config_defaults.mk
+```
+
+Switching configuration files rebuilds everything.
+
+## Tests
+
+```sh
+tests/run_tests.sh       # data model unit tests (with ASan/UBSan)
+```
+
+The SDL build can be driven automatically. `scripts/sim_run.sh script.txt [data dir]`
+starts it headless and can send key presses, IME-committed text and take screenshots (BMP)
+(format described in `main/ui/test_script.hpp`).
+
+## Layout
+
+```
+main/model/   data model (no LVGL dependency): database / filter (filter expressions) / json
+main/ui/      screens: app (modes and keys) / form (free-layout form) / widgets (rows, menus, input fields, etc.)
+main/src/     main.cpp
+APPLaunch/    launcher .desktop file and icon (generated by scripts/make_icon.py)
+tests/        unit tests
+scripts/      deb packaging, deployment, simulator runs, icon generation
+```

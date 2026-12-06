@@ -1,0 +1,1639 @@
+// SPDX-License-Identifier: MIT
+#include "app.hpp"
+
+#include "filter.hpp"
+#include "input_keys.h"
+#include "keyboard_input.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <csignal>
+#include <cstdlib>
+#include <ctime>
+#include <dirent.h>
+#include <fstream>
+#include <sys/stat.h>
+
+namespace cpzdb {
+
+namespace {
+
+volatile std::sig_atomic_t g_quit = 0;
+
+constexpr const char *kExt = ".cdb";
+
+bool ends_with(const std::string &s, const std::string &suffix)
+{
+    return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+void mkdir_p(const std::string &path)
+{
+    std::string cur;
+    for (size_t i = 0; i < path.size(); ++i) {
+        cur += path[i];
+        if (path[i] == '/' && i > 0) mkdir(cur.c_str(), 0755);
+    }
+    mkdir(path.c_str(), 0755);
+}
+
+std::string file_mtime(const std::string &path)
+{
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0) return "";
+    std::tm tm{};
+    localtime_r(&st.st_mtime, &tm);
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &tm);
+    return buf;
+}
+
+int col_px(int width_chars)
+{
+    return std::max(2, width_chars) * kCharPx + 6;
+}
+
+bool is_text_like(FieldType t)
+{
+    return t == FieldType::Text || t == FieldType::Number || t == FieldType::Date || t == FieldType::Time;
+}
+
+std::string type_hint(const Field &f)
+{
+    switch (f.type) {
+    case FieldType::Number: return "Number";
+    case FieldType::Date: return "Date  e.g. 2026-12-31, 12/31, today, +7";
+    case FieldType::Time: return "Time  e.g. 13:30, 1:30pm, now";
+    default: return "";
+    }
+}
+
+Key make_key(const key_item &item)
+{
+    Key k;
+    k.item = &item;
+    k.code = item.key_code;
+    k.nav = item.semantic_key ? item.semantic_key : item.key_code;
+    k.shift = (item.mods & KBD_MOD_SHIFT) != 0;
+    k.ctrl = (item.mods & KBD_MOD_CTRL) != 0;
+    k.repeat = item.key_state == KBD_KEY_REPEATED;
+    if (static_cast<unsigned char>(item.utf8[0]) >= 0x20 && item.utf8[0] != 0x7F) k.text = item.utf8;
+    return k;
+}
+
+const char *kHelp =
+    "■ General\n"
+    " Arrow keys: also F X Z C\n"
+    " M: Menu  H: Help  Esc: Back\n"
+    "\n"
+    "■ List\n"
+    " ↑↓ select  ←→ scroll columns\n"
+    " Enter/Tab card view   1-9 switch view\n"
+    " A add  P duplicate  D delete\n"
+    " S find  N find next\n"
+    " V select view  E edit view\n"
+    " G design fields (L there: form layout)\n"
+    " L smart clip\n"
+    " O files  Q quit\n"
+    "\n"
+    "■ Card\n"
+    " ↑↓ select field  ←→ prev/next record\n"
+    " Enter edit field\n"
+    " Space toggle check / next radio option\n"
+    " Tab/Esc back to list (other keys as in list)\n"
+    "\n"
+    "■ Form layout (Design > L, or Menu)\n"
+    " Place fields anywhere on the card.\n"
+    " Arrows move the selected item.\n"
+    " -/= or Shift+←→ width, [/] label width\n"
+    " ,/. or Shift+↑↓ height (notes, boxes, lines)\n"
+    " N/Tab next item  P previous item\n"
+    " Enter: sizes, position, add/delete items\n"
+    " T add text  B add box  L add line\n"
+    " D delete text/box/line  R automatic layout\n"
+    " A new box surrounds the selected item.\n"
+    " On the card, ↑↓ follows the form top to bottom.\n"
+    "\n"
+    "■ Input\n"
+    " Date: 2026-12-31, 12/31, today, +7, -1\n"
+    " Time: 13:30, 1330, 1:30pm, now\n"
+    " Category: Space to pick, Enter to accept\n"
+    "\n"
+    "■ View filter examples\n"
+    " [Author] = Nat*      wildcards * ?\n"
+    " [Price] >= 1000 AND NOT [Read]\n"
+    " [Date] < 1900-01-01 OR [Genre] = Poetry\n"
+    " [Title] : rail       substring match\n"
+    " cat                  \"cat\" in any field\n"
+    "\n"
+    "■ Smart clip\n"
+    " [Field name] is replaced by the record's value.\n"
+    " While shown, W appends it to clip.txt\n"
+    " and A writes every record in the view.\n"
+    "\n"
+    "■ Files\n"
+    " Data is saved automatically to ~/cpzdb/*.cdb (JSON).\n"
+    " CSV import/export also uses ~/cpzdb.\n";
+
+} // namespace
+
+bool DbApp::quit_requested()
+{
+    return g_quit != 0;
+}
+
+void DbApp::request_quit()
+{
+    g_quit = 1;
+}
+
+const char *DbApp::mode_name() const
+{
+    switch (mode_) {
+    case Mode::Files: return "files";
+    case Mode::List: return "list";
+    case Mode::Card: return "card";
+    case Mode::Design: return "design";
+    case Mode::FieldProps: return "field";
+    case Mode::ViewProps: return "view";
+    case Mode::Columns: return "columns";
+    case Mode::Clips: return "clips";
+    case Mode::Form: return "form";
+    }
+    return "?";
+}
+
+DbApp::DbApp()
+{
+    fonts_.init();
+    lv_obj_t *container = ui_APP_Container;
+    lv_obj_set_style_bg_color(container, lv_color_hex(theme::kLcd), 0);
+    panel_.create(container, fonts_);
+    form_root_ = lv_obj_create(container);
+    lv_obj_remove_style_all(form_root_);
+    lv_obj_set_pos(form_root_, 0, kRowH);
+    lv_obj_set_size(form_root_, kScreenW, kVisibleRows * kRowH);
+    lv_obj_set_style_bg_color(form_root_, lv_color_hex(theme::kLcd), 0);
+    lv_obj_set_style_bg_opa(form_root_, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(form_root_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(form_root_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(form_root_, LV_OBJ_FLAG_HIDDEN);
+    // モーダルは本文領域の上に重ねる
+    modal_layer_ = lv_obj_create(container);
+    lv_obj_remove_style_all(modal_layer_);
+    lv_obj_set_size(modal_layer_, kScreenW, kContentH);
+    lv_obj_remove_flag(modal_layer_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(modal_layer_, LV_OBJ_FLAG_CLICKABLE);
+    modals_ = std::make_unique<ModalHost>(modal_layer_, fonts_);
+
+    // LVGL のキーパッド経路は使わず、LV_EVENT_KEYBOARD だけで操作する
+    cp0_keyboard_set_lvgl_keypad_intercept(1);
+    lv_obj_add_event_cb(root_screen_, keyboard_cb, LV_EVENT_ALL, this);
+
+    const char *env_dir = std::getenv("CPZDB_DIR");
+    const char *home = std::getenv("HOME");
+    data_dir_ = env_dir && *env_dir ? env_dir : std::string(home && *home ? home : "/tmp") + "/cpzdb";
+    while (data_dir_.size() > 1 && data_dir_.back() == '/') data_dir_.pop_back();
+    mkdir_p(data_dir_);
+
+    // 前回のファイルを開く。初回はサンプルを作る。
+    std::string last;
+    {
+        std::ifstream in(data_dir_ + "/.last");
+        std::getline(in, last);
+    }
+    scan_files();
+    if (!last.empty() && open_file(db_path(last), true)) return;
+    if (files_.empty()) {
+        create_database("Books", make_sample_database());
+        if (has_db_) {
+            flash("Created sample database  H:Help");
+            return;
+        }
+    }
+    set_mode(Mode::Files);
+}
+
+DbApp::~DbApp()
+{
+    // カード表示のまま終了したときも、何も入力していない新規レコードは残さない
+    if (has_db_ && mode_ == Mode::Card) {
+        const Record *r = db_.record_by_id(card_id_);
+        if (r && r->values.empty()) {
+            db_.remove_record(card_id_);
+            db_.save(path_);
+        }
+    }
+    lv_obj_remove_event_cb_with_user_data(root_screen_, keyboard_cb, this);
+    modals_.reset();
+    cp0_keyboard_set_lvgl_keypad_intercept(0);
+}
+
+// ---- 共通 -----------------------------------------------------------------
+
+void DbApp::keyboard_cb(lv_event_t *event)
+{
+    if (LV_EVENT_KEYBOARD == 0 || lv_event_get_code(event) != static_cast<lv_event_code_t>(LV_EVENT_KEYBOARD))
+        return;
+    auto *self = static_cast<DbApp *>(lv_event_get_user_data(event));
+    const auto *item = static_cast<const key_item *>(lv_event_get_param(event));
+    if (self && item) self->on_keyboard(*item);
+}
+
+void DbApp::on_keyboard(const key_item &item)
+{
+    if (item.key_state == KBD_KEY_RELEASED) return;
+    const Key key = make_key(item);
+    if (!modals_->dispatch(key)) {
+        switch (mode_) {
+        case Mode::Files: key_files(key); break;
+        case Mode::List: key_list(key); break;
+        case Mode::Card: key_card(key); break;
+        case Mode::Design: key_design(key); break;
+        case Mode::FieldProps: key_field_props(key); break;
+        case Mode::ViewProps: key_view_props(key); break;
+        case Mode::Columns: key_columns(key); break;
+        case Mode::Clips: key_clips(key); break;
+        case Mode::Form: key_form(key); break;
+        }
+    }
+    modals_->collect_garbage();
+    render();
+}
+
+void DbApp::set_mode(Mode mode)
+{
+    if (mode_ != mode) panel_.reset_scroll();
+    mode_ = mode;
+    render();
+}
+
+void DbApp::update_title()
+{
+    const std::string title = (mode_ == Mode::Files || !has_db_ || db_.title.empty()) ? "Database" : db_.title;
+    if (title == page_title_) return;
+    set_page_title(title);
+    // 標準のタイトルは欧文フォントなので、日本語が出るよう本文フォントに替える
+    if (AppTopBarComponent *component = top_bar_component("cp0.title"))
+        if (lv_obj_t *obj = component->obj())
+            if (lv_obj_t *label = lv_obj_get_child(obj, 0)) lv_obj_set_style_text_font(label, fonts_.body(), 0);
+}
+
+void DbApp::render()
+{
+    update_title();
+    const bool form = has_db_ && (mode_ == Mode::Form || (mode_ == Mode::Card && db_.custom_form));
+    if (form) lv_obj_remove_flag(form_root_, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(form_root_, LV_OBJ_FLAG_HIDDEN);
+    switch (mode_) {
+    case Mode::Files: render_files(); break;
+    case Mode::List: render_list(); break;
+    case Mode::Card: render_card(); break;
+    case Mode::Design: render_design(); break;
+    case Mode::FieldProps: render_field_props(); break;
+    case Mode::ViewProps: render_view_props(); break;
+    case Mode::Columns: render_columns(); break;
+    case Mode::Clips: render_clips(); break;
+    case Mode::Form: render_form_editor(); break;
+    }
+}
+
+void DbApp::show_help()
+{
+    modals_->push<MessageModal>("Help  (HP 200LX style Database)", kHelp);
+}
+
+// ---- ファイル -------------------------------------------------------------
+
+std::string DbApp::db_path(const std::string &name) const
+{
+    return data_dir_ + "/" + name;
+}
+
+void DbApp::scan_files()
+{
+    files_.clear();
+    if (DIR *dir = opendir(data_dir_.c_str())) {
+        while (dirent *e = readdir(dir)) {
+            const std::string name = e->d_name;
+            if (name[0] != '.' && ends_with(name, kExt)) files_.push_back(name);
+        }
+        closedir(dir);
+    }
+    std::sort(files_.begin(), files_.end());
+    files_sel_ = std::clamp(files_sel_, 0, std::max(0, static_cast<int>(files_.size()) - 1));
+}
+
+bool DbApp::open_file(const std::string &path, bool quiet)
+{
+    Database db;
+    std::string error;
+    if (!db.load(path, &error)) {
+        if (!quiet) flash(error, true);
+        return false;
+    }
+    db_ = std::move(db);
+    path_ = path;
+    has_db_ = true;
+    list_sel_ = 0;
+    hscroll_ = 0;
+    find_text_.clear();
+    refresh_ids();
+    remember_last();
+    set_mode(Mode::List);
+    if (!filter_error_.empty()) flash("Filter error: " + filter_error_, true);
+    return true;
+}
+
+void DbApp::remember_last()
+{
+    const size_t slash = path_.find_last_of('/');
+    write_file_atomic(data_dir_ + "/.last", (slash == std::string::npos ? path_ : path_.substr(slash + 1)) + "\n");
+}
+
+void DbApp::save()
+{
+    if (!has_db_) return;
+    std::string error;
+    if (!db_.save(path_, &error)) flash(error, true);
+}
+
+std::string DbApp::sanitize_filename(const std::string &title) const
+{
+    std::string name;
+    for (char c : trim(title)) name += (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?') ? '_' : c;
+    while (!name.empty() && name[0] == '.') name.erase(0, 1);
+    if (name.empty()) name = "database";
+    return name;
+}
+
+void DbApp::create_database(const std::string &title, Database db)
+{
+    db.title = title;
+    const std::string name = sanitize_filename(title) + kExt;
+    const std::string path = db_path(name);
+    std::string error;
+    if (!db.save(path, &error)) {
+        flash(error, true);
+        return;
+    }
+    scan_files();
+    open_file(path);
+}
+
+void DbApp::prompt_new_database()
+{
+    modals_->push<PromptModal>("New database name", "", [this](const std::string &text, std::string &error) {
+        const std::string title = trim(text);
+        if (title.empty()) {
+            error = "Enter a name";
+            return false;
+        }
+        struct stat st{};
+        if (stat(db_path(sanitize_filename(title) + kExt).c_str(), &st) == 0) {
+            error = "A file with that name exists";
+            return false;
+        }
+        create_database(title, make_empty_database(title));
+        if (has_db_) {
+            design_sel_ = 0;
+            set_mode(Mode::Design);
+            flash("Now design the fields (A:Add)");
+        }
+        return true;
+    });
+}
+
+void DbApp::choose_csv(bool into_current)
+{
+    std::vector<std::string> csvs;
+    if (DIR *dir = opendir(data_dir_.c_str())) {
+        while (dirent *e = readdir(dir)) {
+            const std::string name = e->d_name;
+            if (name[0] != '.' && (ends_with(name, ".csv") || ends_with(name, ".CSV"))) csvs.push_back(name);
+        }
+        closedir(dir);
+    }
+    std::sort(csvs.begin(), csvs.end());
+    if (csvs.empty()) {
+        flash("No CSV files (" + data_dir_ + ")", true);
+        return;
+    }
+    std::vector<MenuItem> items;
+    for (const auto &c : csvs) items.push_back({c, file_mtime(db_path(c)).substr(0, 10)});
+    modals_->push<MenuModal>(into_current ? "CSV to import (append)" : "New database from CSV", items,
+                             [this, csvs, into_current](int index) {
+        const std::string &name = csvs[static_cast<size_t>(index)];
+        std::string error;
+        if (into_current) {
+            const int n = db_.import_csv(db_path(name), &error);
+            if (n < 0) {
+                flash(error, true);
+                return;
+            }
+            save();
+            refresh_ids();
+            flash(std::to_string(n) + " records imported");
+            return;
+        }
+        std::string title = name.substr(0, name.size() - 4);
+        if (std::ifstream(db_path(sanitize_filename(title) + kExt)).good()) title += "_csv";
+        Database db;
+        db.title = title;
+        const int n = db.import_csv(db_path(name), &error);
+        if (n < 0) {
+            flash(error, true);
+            return;
+        }
+        create_database(title, std::move(db));
+        flash(std::to_string(n) + " records imported");
+    });
+}
+
+void DbApp::export_csv(bool view_only)
+{
+    std::string name = sanitize_filename(db_.title);
+    if (view_only) name += "_" + sanitize_filename(db_.view().name);
+    name += ".csv";
+    std::string error;
+    if (!db_.export_csv(db_path(name), view_only ? &db_.view() : nullptr, &error)) {
+        flash(error, true);
+        return;
+    }
+    flash("Exported: " + name);
+}
+
+// ---- レコード ---------------------------------------------------------------
+
+void DbApp::refresh_ids(int keep_record_id)
+{
+    if (!keep_record_id) keep_record_id = current_record_id();
+    db_.ensure_view();
+    ids_ = db_.view_record_ids(db_.view(), &filter_error_);
+    if (keep_record_id) {
+        const int index = view_index_of(keep_record_id);
+        if (index >= 0) list_sel_ = index;
+    }
+    list_sel_ = std::clamp(list_sel_, 0, std::max(0, static_cast<int>(ids_.size()) - 1));
+    const int ncols = static_cast<int>(db_.view().columns.size());
+    hscroll_ = std::clamp(hscroll_, 0, std::max(0, ncols - 1));
+}
+
+int DbApp::current_record_id() const
+{
+    if (mode_ == Mode::Card) return card_id_;
+    if (list_sel_ >= 0 && list_sel_ < static_cast<int>(ids_.size())) return ids_[static_cast<size_t>(list_sel_)];
+    return 0;
+}
+
+int DbApp::view_index_of(int record_id) const
+{
+    for (size_t i = 0; i < ids_.size(); ++i)
+        if (ids_[i] == record_id) return static_cast<int>(i);
+    return -1;
+}
+
+void DbApp::add_record()
+{
+    if (db_.fields.empty()) {
+        flash("Design fields first (G)", true);
+        return;
+    }
+    if (mode_ == Mode::Card) drop_blank_record(card_id_);
+    const int id = db_.add_record().id;
+    refresh_ids(id);
+    entry_mode_ = true;
+    open_card(id);
+    card_sel_ = 0;
+    edit_field(0);
+}
+
+void DbApp::duplicate_record()
+{
+    const int id = current_record_id();
+    if (!id) return;
+    const int copy = db_.duplicate_record(id);
+    save();
+    refresh_ids(copy);
+    if (mode_ == Mode::Card) card_id_ = copy;
+    flash("Record duplicated");
+}
+
+void DbApp::delete_record()
+{
+    const int id = current_record_id();
+    if (!id) return;
+    std::string label;
+    if (const Record *r = db_.record_by_id(id))
+        for (const auto &f : db_.fields)
+            if (f.type != FieldType::Note && !db_.value(*r, f.id).empty()) {
+                label = display_value(f, db_.value(*r, f.id));
+                break;
+            }
+    modals_->push<ConfirmModal>("Delete record \"" + fit_width(label, 24) + "\"?", [this, id] {
+        int index = view_index_of(id);
+        db_.remove_record(id);
+        save();
+        refresh_ids(-1);
+        if (index < 0) index = list_sel_;
+        list_sel_ = std::clamp(index, 0, std::max(0, static_cast<int>(ids_.size()) - 1));
+        if (mode_ == Mode::Card) {
+            if (ids_.empty()) set_mode(Mode::List);
+            else card_id_ = ids_[static_cast<size_t>(list_sel_)];
+        }
+        flash("Deleted");
+    });
+}
+
+void DbApp::drop_blank_record(int record_id)
+{
+    const Record *r = db_.record_by_id(record_id);
+    if (r && r->values.empty()) {
+        db_.remove_record(record_id);
+        save();
+        refresh_ids(-1);
+    }
+}
+
+void DbApp::find_prompt()
+{
+    modals_->push<PromptModal>("Find text (all fields)", find_text_,
+                               [this](const std::string &text, std::string &) {
+                                   find_text_ = trim(text);
+                                   if (!find_text_.empty()) find_next();
+                                   return true;
+                               });
+}
+
+void DbApp::find_next()
+{
+    if (find_text_.empty()) {
+        find_prompt();
+        return;
+    }
+    const int n = static_cast<int>(ids_.size());
+    if (n == 0) {
+        flash("No records", true);
+        return;
+    }
+    int start = mode_ == Mode::Card ? view_index_of(card_id_) : list_sel_;
+    if (start < 0) start = n - 1;
+    for (int k = 1; k <= n; ++k) {
+        const int index = (start + k) % n;
+        const Record *r = db_.record_by_id(ids_[static_cast<size_t>(index)]);
+        if (!r || !db_.record_contains(*r, find_text_)) continue;
+        list_sel_ = index;
+        if (mode_ == Mode::Card) {
+            card_id_ = r->id;
+            for (size_t i = 0; i < db_.fields.size(); ++i)
+                if (contains_ci(db_.value(*r, db_.fields[i].id), find_text_)) {
+                    card_sel_ = static_cast<int>(i);
+                    break;
+                }
+        }
+        if (index <= start) flash("Wrapped to top: " + find_text_);
+        else flash("Found: " + find_text_ + "  (N:Next)");
+        return;
+    }
+    flash("Not found: " + find_text_, true);
+}
+
+void DbApp::run_clip_menu()
+{
+    if (db_.clips.empty()) {
+        flash("No clips (M > Edit clips)", true);
+        return;
+    }
+    if (!current_record_id()) {
+        flash("No records", true);
+        return;
+    }
+    std::vector<MenuItem> items;
+    for (const auto &c : db_.clips) items.push_back({c.name, ""});
+    modals_->push<MenuModal>("Smart clip", items,
+                             [this](int index) { show_clip(db_.clips[static_cast<size_t>(index)]); });
+}
+
+void DbApp::show_clip(const Clip &clip)
+{
+    const Record *r = db_.record_by_id(current_record_id());
+    if (!r) return;
+    const std::string text = db_.render_clip(clip, *r);
+    auto &msg = modals_->push<MessageModal>("Clip: " + clip.name, text, "W:Append to clip.txt  A:All records  Enter:Close");
+    const Clip copy = clip;
+    msg.extra_keys = [this, text, copy](const Key &key) {
+        if (key.repeat) return false;
+        if (key.code == KEY_W) {
+            append_clip_file(text, "1 record");
+            return true;
+        }
+        if (key.code == KEY_A) {
+            std::string all;
+            for (int id : ids_)
+                if (const Record *rec = db_.record_by_id(id)) all += db_.render_clip(copy, *rec) + "\n\n";
+            append_clip_file(all, std::to_string(ids_.size()) + " records");
+            return true;
+        }
+        return false;
+    };
+}
+
+void DbApp::append_clip_file(const std::string &text, const std::string &label)
+{
+    const std::string path = data_dir_ + "/clip.txt";
+    std::ofstream out(path, std::ios::app | std::ios::binary);
+    out << text;
+    if (text.empty() || text.back() != '\n') out << '\n';
+    out << "----\n";
+    if (out) flash("Appended " + label + " to clip.txt");
+    else flash("Cannot write clip.txt", true);
+}
+
+void DbApp::show_main_menu()
+{
+    struct Entry
+    {
+        MenuItem item;
+        std::function<void()> action;
+    };
+    auto entries = std::make_shared<std::vector<Entry>>();
+    auto add = [&](const std::string &label, const std::string &hint, std::function<void()> action) {
+        entries->push_back({{label, hint}, std::move(action)});
+    };
+    add("Add record", "A", [this] { add_record(); });
+    add("Duplicate record", "P", [this] { duplicate_record(); });
+    add("Delete record", "D", [this] { delete_record(); });
+    add("Find", "S", [this] { find_prompt(); });
+    add("Find next", "N", [this] { find_next(); });
+    add("Select view", "V", [this] { choose_view_menu(); });
+    add("Edit view", "E", [this] { view_sel_ = 0; set_mode(Mode::ViewProps); });
+    add("New view", "", [this] { new_view(); });
+    add("Design fields", "G", [this] { design_sel_ = 0; set_mode(Mode::Design); });
+    add("Form layout", "", [this] { open_form_editor(mode_ == Mode::Card ? card_sel_ : 0); });
+    add("Smart clip", "L", [this] { run_clip_menu(); });
+    add("Edit clips", "", [this] {
+        clips_return_ = mode_;
+        clip_sel_ = 0;
+        set_mode(Mode::Clips);
+    });
+    add("Export CSV (this view)", "", [this] { export_csv(true); });
+    add("Export CSV (all fields)", "", [this] { export_csv(false); });
+    add("Import CSV (append)", "", [this] { choose_csv(true); });
+    add("Rename database", "", [this] {
+        modals_->push<PromptModal>("Database name", db_.title, [this](const std::string &t, std::string &e) {
+            if (trim(t).empty()) {
+                e = "Enter a name";
+                return false;
+            }
+            db_.title = trim(t);
+            save();
+            return true;
+        });
+    });
+    add("Files", "O", [this] {
+        scan_files();
+        set_mode(Mode::Files);
+    });
+    add("Help", "H", [this] { show_help(); });
+    add("Quit", "Q", [this] { request_quit(); });
+    std::vector<MenuItem> items;
+    for (const auto &e : *entries) items.push_back(e.item);
+    modals_->push<MenuModal>("Menu", items, [entries](int index) { (*entries)[static_cast<size_t>(index)].action(); });
+}
+
+// ---- カード -----------------------------------------------------------------
+
+void DbApp::open_card(int record_id)
+{
+    if (!db_.record_by_id(record_id)) return;
+    card_id_ = record_id;
+    card_sel_ = std::clamp(card_sel_, 0, std::max(0, static_cast<int>(db_.fields.size()) - 1));
+    set_mode(Mode::Card);
+}
+
+void DbApp::commit_field(int field_index, const std::string &raw)
+{
+    Record *r = db_.record_by_id(card_id_);
+    if (!r || field_index < 0 || field_index >= static_cast<int>(db_.fields.size())) return;
+    db_.set_raw(*r, db_.fields[static_cast<size_t>(field_index)].id, raw);
+    save();
+    refresh_ids(card_id_);
+}
+
+void DbApp::after_field_commit(int field_index)
+{
+    if (!entry_mode_) return;
+    // フォームの並び (自由配置なら上から・左から) で次の項目へ
+    const std::vector<int> order = db_.form_order();
+    const auto it = std::find(order.begin(), order.end(), field_index);
+    const int next = (it == order.end() || it + 1 == order.end()) ? -1 : *(it + 1);
+    if (next < 0) {
+        entry_mode_ = false;
+        flash("Record entered");
+        return;
+    }
+    card_sel_ = next;
+    const FieldType t = db_.fields[static_cast<size_t>(next)].type;
+    if (is_text_like(t) || t == FieldType::Radio || t == FieldType::Category) edit_field(next);
+    else entry_mode_ = false;
+}
+
+void DbApp::toggle_or_cycle(int field_index)
+{
+    Record *r = db_.record_by_id(card_id_);
+    if (!r || field_index < 0 || field_index >= static_cast<int>(db_.fields.size())) return;
+    const Field &f = db_.fields[static_cast<size_t>(field_index)];
+    const std::string cur = db_.value(*r, f.id);
+    if (f.type == FieldType::Check) {
+        commit_field(field_index, cur.empty() ? "1" : "");
+    } else if (f.type == FieldType::Radio && !f.options.empty()) {
+        auto it = std::find(f.options.begin(), f.options.end(), cur);
+        std::string next;
+        if (it == f.options.end()) next = f.options.front();
+        else if (it + 1 != f.options.end()) next = *(it + 1);
+        commit_field(field_index, next);
+    }
+}
+
+void DbApp::edit_field(int field_index)
+{
+    Record *r = db_.record_by_id(card_id_);
+    if (!r || field_index < 0 || field_index >= static_cast<int>(db_.fields.size())) return;
+    const Field field = db_.fields[static_cast<size_t>(field_index)];
+    const std::string cur = db_.value(*r, field.id);
+    card_sel_ = field_index;
+
+    switch (field.type) {
+    case FieldType::Check:
+        toggle_or_cycle(field_index);
+        after_field_commit(field_index);
+        return;
+    case FieldType::Note:
+        modals_->push<EditorModal>("Note: " + field.name, cur, [this, field_index](const std::string &text) {
+            commit_field(field_index, text);
+            entry_mode_ = false;
+        });
+        return;
+    case FieldType::Radio: {
+        std::vector<MenuItem> items;
+        int selected = static_cast<int>(field.options.size());
+        for (size_t i = 0; i < field.options.size(); ++i) {
+            items.push_back({field.options[i], ""});
+            if (field.options[i] == cur) selected = static_cast<int>(i);
+        }
+        items.push_back({"(none)", ""});
+        auto &menu = modals_->push<MenuModal>(field.name, items, [this, field, field_index](int index) {
+            commit_field(field_index, index < static_cast<int>(field.options.size())
+                                          ? field.options[static_cast<size_t>(index)] : "");
+            after_field_commit(field_index);
+        }, selected);
+        menu.on_cancel = [this] { entry_mode_ = false; };
+        return;
+    }
+    case FieldType::Category: {
+        std::vector<std::string> current = split_categories(cur);
+        std::vector<std::string> names = field.options;
+        for (const auto &c : current)
+            if (std::find(names.begin(), names.end(), c) == names.end()) names.push_back(c);
+        std::vector<MenuItem> items;
+        for (const auto &n : names)
+            items.push_back({n, "", std::find(current.begin(), current.end(), n) != current.end()});
+        items.push_back({"Type in…", "Enter"});
+        const size_t other = names.size();
+        auto &menu = modals_->push<MenuModal>(field.name + " (Space:Pick Enter:OK)", items,
+                                              [this, names, field_index](const std::vector<bool> &checked) {
+            std::vector<std::string> chosen;
+            for (size_t i = 0; i < names.size(); ++i)
+                if (checked[i]) chosen.push_back(names[i]);
+            commit_field(field_index, join_categories(chosen));
+            after_field_commit(field_index);
+        });
+        MenuModal *menu_ptr = &menu;
+        menu.on_cancel = [this] { entry_mode_ = false; };
+        menu.on_enter_item = [this, names, field, field_index, other, menu_ptr](int index, const std::vector<bool> &checked) {
+            if (static_cast<size_t>(index) != other) return false;
+            std::vector<std::string> chosen;
+            for (size_t i = 0; i < names.size(); ++i)
+                if (checked[i]) chosen.push_back(names[i]);
+            modals_->close(menu_ptr);
+            auto &p = modals_->push<PromptModal>(field.name + " (separate with ;)", join_categories(chosen),
+                                                 [this, field, field_index](const std::string &text, std::string &error) {
+                std::string out;
+                if (!normalize_value(field, text, out, &error)) return false;
+                commit_field(field_index, out);
+                after_field_commit(field_index);
+                return true;
+            });
+            p.on_cancel = [this] { entry_mode_ = false; };
+            return true;
+        };
+        return;
+    }
+    default: break;
+    }
+
+    const std::string hint = type_hint(field);
+    auto &prompt = modals_->push<PromptModal>(field.name + (hint.empty() ? "" : "  (" + hint + ")"), cur,
+                                              [this, field, field_index](const std::string &text, std::string &error) {
+        std::string out;
+        if (!normalize_value(field, text, out, &error)) return false;
+        commit_field(field_index, out);
+        after_field_commit(field_index);
+        return true;
+    }, field.type == FieldType::Text);
+    prompt.on_cancel = [this] { entry_mode_ = false; };
+    if (entry_mode_) prompt.set_note("Enter:Next field  Esc:Finish");
+}
+
+// ---- ビュー -----------------------------------------------------------------
+
+void DbApp::choose_view_menu()
+{
+    std::vector<MenuItem> items;
+    for (size_t i = 0; i < db_.views.size(); ++i)
+        items.push_back({db_.views[i].name, i < 9 ? std::to_string(i + 1) : ""});
+    items.push_back({"+ New view", ""});
+    modals_->push<MenuModal>("Select view", items, [this](int index) {
+        if (index >= static_cast<int>(db_.views.size())) {
+            new_view();
+            return;
+        }
+        db_.current_view = index;
+        hscroll_ = 0;
+        save();
+        refresh_ids();
+        if (!filter_error_.empty()) flash("Filter error: " + filter_error_, true);
+    }, db_.current_view);
+}
+
+void DbApp::new_view()
+{
+    modals_->push<PromptModal>("New view name", "", [this](const std::string &text, std::string &error) {
+        if (trim(text).empty()) {
+            error = "Enter a name";
+            return false;
+        }
+        db_.views.push_back(db_.make_default_view(trim(text)));
+        db_.current_view = static_cast<int>(db_.views.size()) - 1;
+        hscroll_ = 0;
+        save();
+        refresh_ids();
+        view_sel_ = 0;
+        set_mode(Mode::ViewProps);
+        return true;
+    });
+}
+
+void DbApp::edit_sort_key(int key_index)
+{
+    std::vector<MenuItem> items{{"(none)", ""}};
+    for (const auto &f : db_.fields) items.push_back({f.name, field_type_name(f.type)});
+    View &view = db_.view();
+    int selected = 0;
+    if (key_index < static_cast<int>(view.sort.size())) selected = db_.field_index(view.sort[static_cast<size_t>(key_index)].field_id) + 1;
+    modals_->push<MenuModal>("Sort key " + std::to_string(key_index + 1), items, [this, key_index](int index) {
+        View &v = db_.view();
+        if (index == 0) {
+            if (key_index < static_cast<int>(v.sort.size())) v.sort.erase(v.sort.begin() + key_index);
+            save();
+            refresh_ids();
+            return;
+        }
+        const int field_id = db_.fields[static_cast<size_t>(index - 1)].id;
+        modals_->push<MenuModal>("Order", std::vector<MenuItem>{{"Ascending (A→Z, 0→9)", ""}, {"Descending (Z→A, 9→0)", ""}},
+                                 [this, key_index, field_id](int order) {
+            View &vv = db_.view();
+            const SortKey key{field_id, order == 1};
+            if (key_index < static_cast<int>(vv.sort.size())) vv.sort[static_cast<size_t>(key_index)] = key;
+            else vv.sort.push_back(key);
+            save();
+            refresh_ids();
+        });
+    }, selected);
+}
+
+void DbApp::edit_filter()
+{
+    auto &p = modals_->push<PromptModal>("Filter", db_.view().filter, [this](const std::string &text, std::string &error) {
+        Filter filter;
+        if (!filter.compile(db_, text, &error)) return false;
+        db_.view().filter = trim(text);
+        save();
+        refresh_ids();
+        flash(std::to_string(ids_.size()) + " records match");
+        return true;
+    }, false);
+    p.set_note("e.g. [Author]=Nat* AND NOT [Read]  (H:Help)");
+}
+
+// ---- デザイン -------------------------------------------------------------
+
+void DbApp::add_field_prompt()
+{
+    modals_->push<PromptModal>("New field name", "", [this](const std::string &text, std::string &error) {
+        const std::string name = trim(text);
+        if (name.empty() || name.find_first_of("[]") != std::string::npos) {
+            error = "Enter a name ([ ] not allowed)";
+            return false;
+        }
+        if (db_.field_by_name(name)) {
+            error = "A field with that name exists";
+            return false;
+        }
+        std::vector<MenuItem> items;
+        for (FieldType t : all_field_types()) items.push_back({field_type_name(t), ""});
+        modals_->push<MenuModal>("Type of \"" + name + "\"", items, [this, name](int index) {
+            Field &f = db_.add_field(name, all_field_types()[static_cast<size_t>(index)]);
+            const int id = f.id;
+            const FieldType type = f.type;
+            if (type != FieldType::Note) db_.view().columns.push_back({id, f.width});
+            save();
+            refresh_ids();
+            design_sel_ = db_.field_index(id);
+            flash("Added field \"" + name + "\"");
+            if (type == FieldType::Radio || type == FieldType::Category) edit_options(*db_.field_by_id(id), false);
+        });
+        return true;
+    });
+}
+
+void DbApp::delete_field()
+{
+    if (design_sel_ < 0 || design_sel_ >= static_cast<int>(db_.fields.size())) return;
+    if (db_.fields.size() <= 1) {
+        flash("Cannot delete the last field", true);
+        return;
+    }
+    const Field f = db_.fields[static_cast<size_t>(design_sel_)];
+    modals_->push<ConfirmModal>("Delete field \"" + f.name + "\" and all its data?", [this, f] {
+        db_.remove_field(f.id);
+        for (auto &v : db_.views)
+            if (v.columns.empty()) v.columns.push_back({db_.fields[0].id, db_.fields[0].width});
+        save();
+        refresh_ids();
+        design_sel_ = std::min(design_sel_, static_cast<int>(db_.fields.size()) - 1);
+        flash("Deleted");
+    });
+}
+
+void DbApp::change_field_type(Field &field, FieldType type)
+{
+    if (field.type == type) return;
+    field.type = type;
+    if (type != FieldType::Note) field.form.h = 1;
+    // ラジオ/カテゴリにしたときは既存の値を選択肢にする
+    if ((type == FieldType::Radio || type == FieldType::Category) && field.options.empty()) {
+        for (const auto &r : db_.records)
+            for (const auto &v : split_categories(db_.value(r, field.id)))
+                if (std::find(field.options.begin(), field.options.end(), v) == field.options.end() &&
+                    field.options.size() < 32)
+                    field.options.push_back(v);
+    }
+    int failed = 0;
+    for (auto &r : db_.records) {
+        const std::string raw = db_.value(r, field.id);
+        if (raw.empty()) continue;
+        std::string out;
+        if (normalize_value(field, raw, out)) db_.set_raw(r, field.id, out);
+        else ++failed;
+    }
+    save();
+    refresh_ids();
+    if (failed) flash(std::to_string(failed) + " values could not be converted (kept as is)", true);
+    else flash("Type changed to " + std::string(field_type_name(type)));
+}
+
+void DbApp::edit_options(Field &field, bool)
+{
+    std::string joined;
+    for (const auto &o : field.options) joined += (joined.empty() ? "" : ";") + o;
+    const int id = field.id;
+    auto &p = modals_->push<PromptModal>("Options for \"" + field.name + "\" (separate with ;)", joined,
+                                         [this, id](const std::string &text, std::string &error) {
+        Field *f = db_.field_by_id(id);
+        if (!f) return true;
+        std::vector<std::string> options = split_categories(text);
+        if (f->type == FieldType::Radio && options.empty()) {
+            error = "Enter at least one option";
+            return false;
+        }
+        f->options = options;
+        save();
+        return true;
+    });
+    p.set_note("e.g. High;Mid;Low");
+}
+
+void DbApp::edit_field_prop(int prop)
+{
+    Field *field = db_.field_by_id(prop_field_id_);
+    if (!field) return;
+    const int id = field->id;
+    switch (prop) {
+    case 0:
+        modals_->push<PromptModal>("Field name", field->name, [this, id](const std::string &text, std::string &error) {
+            const std::string name = trim(text);
+            const Field *other = db_.field_by_name(name);
+            if (name.empty() || name.find_first_of("[]") != std::string::npos) {
+                error = "Enter a name ([ ] not allowed)";
+                return false;
+            }
+            if (other && other->id != id) {
+                error = "A field with that name exists";
+                return false;
+            }
+            Field *f = db_.field_by_id(id);
+            const std::string old = f->name;
+            f->name = name;
+            // クリップの [旧名] を新しい名前に置き換える
+            for (auto &c : db_.clips) {
+                std::string from = "[" + old + "]", to = "[" + name + "]";
+                for (size_t pos = 0; (pos = c.text.find(from, pos)) != std::string::npos; pos += to.size())
+                    c.text.replace(pos, from.size(), to);
+            }
+            save();
+            return true;
+        });
+        break;
+    case 1: {
+        std::vector<MenuItem> items;
+        int selected = 0;
+        for (size_t i = 0; i < all_field_types().size(); ++i) {
+            items.push_back({field_type_name(all_field_types()[i]), ""});
+            if (all_field_types()[i] == field->type) selected = static_cast<int>(i);
+        }
+        modals_->push<MenuModal>("Type (existing data is converted)", items, [this, id](int index) {
+            if (Field *f = db_.field_by_id(id)) change_field_type(*f, all_field_types()[static_cast<size_t>(index)]);
+        }, selected);
+        break;
+    }
+    case 2:
+        modals_->push<PromptModal>("Default list column width (1-40 chars)", std::to_string(field->width),
+                                   [this, id](const std::string &text, std::string &error) {
+            const int w = std::atoi(trim(text).c_str());
+            if (w < 1 || w > 40) {
+                error = "Enter a number from 1 to 40";
+                return false;
+            }
+            db_.field_by_id(id)->width = w;
+            save();
+            return true;
+        }, false);
+        break;
+    case 3:
+        if (field->type == FieldType::Radio || field->type == FieldType::Category) edit_options(*field, false);
+        else if (field->type == FieldType::Number)
+            modals_->push<PromptModal>("Decimal places (0-6, blank = as typed)",
+                                       field->decimals < 0 ? "" : std::to_string(field->decimals),
+                                       [this, id](const std::string &text, std::string &error) {
+                const std::string t = trim(text);
+                int d = -1;
+                if (!t.empty()) {
+                    d = std::atoi(t.c_str());
+                    if (d < 0 || d > 6 || t.find_first_not_of("0123456789") != std::string::npos) {
+                        error = "Enter a number from 0 to 6";
+                        return false;
+                    }
+                }
+                db_.field_by_id(id)->decimals = d;
+                save();
+                return true;
+            }, false);
+        break;
+    default: break;
+    }
+}
+
+// ---- キー処理 ---------------------------------------------------------------
+
+bool DbApp::handle_common_record_keys(const Key &key)
+{
+    if (key.repeat) return false;
+    switch (key.code) {
+    case KEY_A: add_record(); return true;
+    case KEY_P: duplicate_record(); return true;
+    case KEY_D:
+    case KEY_DELETE: delete_record(); return true;
+    case KEY_S:
+    case KEY_SLASH: find_prompt(); return true;
+    case KEY_N: find_next(); return true;
+    case KEY_V: choose_view_menu(); return true;
+    case KEY_E:
+        view_sel_ = 0;
+        set_mode(Mode::ViewProps);
+        return true;
+    case KEY_G:
+        design_sel_ = mode_ == Mode::Card ? card_sel_ : 0;
+        set_mode(Mode::Design);
+        return true;
+    case KEY_L: run_clip_menu(); return true;
+    case KEY_M: show_main_menu(); return true;
+    case KEY_H:
+    case KEY_F1: show_help(); return true;
+    case KEY_O:
+        scan_files();
+        set_mode(Mode::Files);
+        return true;
+    case KEY_Q: request_quit(); return true;
+    // HP 200LX 風のファンクションキー
+    case KEY_F2: find_prompt(); return true;
+    case KEY_F3: add_record(); return true;
+    case KEY_F5: run_clip_menu(); return true;
+    case KEY_F6: choose_view_menu(); return true;
+    case KEY_F8: delete_record(); return true;
+    case KEY_F9:
+        design_sel_ = 0;
+        set_mode(Mode::Design);
+        return true;
+    case KEY_F10: show_main_menu(); return true;
+    default: return false;
+    }
+}
+
+void DbApp::key_files(const Key &key)
+{
+    const int n = static_cast<int>(files_.size());
+    if (key.nav == KEY_UP) files_sel_ = std::max(0, files_sel_ - 1);
+    else if (key.nav == KEY_DOWN) files_sel_ = std::min(std::max(0, n - 1), files_sel_ + 1);
+    else if (key.repeat) return;
+    else if (key.code == KEY_ENTER && n) open_file(db_path(files_[static_cast<size_t>(files_sel_)]));
+    else if (key.code == KEY_N) prompt_new_database();
+    else if (key.code == KEY_I) choose_csv(false);
+    else if (key.code == KEY_D && n) {
+        const std::string name = files_[static_cast<size_t>(files_sel_)];
+        modals_->push<ConfirmModal>("Delete \"" + name + "\"?", [this, name] {
+            const std::string path = db_path(name);
+            std::remove(path.c_str());
+            if (path == path_) has_db_ = false;
+            scan_files();
+            flash("Deleted");
+        });
+    } else if (key.code == KEY_H || key.code == KEY_F1) show_help();
+    else if (key.code == KEY_ESC) {
+        if (has_db_) set_mode(Mode::List);
+        else request_quit();
+    } else if (key.code == KEY_Q) request_quit();
+}
+
+void DbApp::key_list(const Key &key)
+{
+    const int n = static_cast<int>(ids_.size());
+    const int ncols = static_cast<int>(db_.view().columns.size());
+    if (key.nav == KEY_UP) list_sel_ = std::max(0, list_sel_ - 1);
+    else if (key.nav == KEY_DOWN) list_sel_ = std::min(std::max(0, n - 1), list_sel_ + 1);
+    else if (key.nav == KEY_PAGEUP) list_sel_ = std::max(0, list_sel_ - kVisibleRows);
+    else if (key.nav == KEY_PAGEDOWN) list_sel_ = std::min(std::max(0, n - 1), list_sel_ + kVisibleRows);
+    else if (key.nav == KEY_HOME) list_sel_ = 0;
+    else if (key.nav == KEY_END) list_sel_ = std::max(0, n - 1);
+    else if (key.nav == KEY_LEFT) hscroll_ = std::max(0, hscroll_ - 1);
+    else if (key.nav == KEY_RIGHT) hscroll_ = std::min(std::max(0, ncols - 1), hscroll_ + 1);
+    else if (handle_common_record_keys(key)) return;
+    else if (key.repeat) return;
+    else if ((key.code == KEY_ENTER || key.code == KEY_TAB || key.code == KEY_F4) && n)
+        open_card(ids_[static_cast<size_t>(list_sel_)]);
+    else if (key.code >= KEY_1 && key.code <= KEY_9) {
+        const int v = static_cast<int>(key.code - KEY_1);
+        if (v < static_cast<int>(db_.views.size())) {
+            db_.current_view = v;
+            hscroll_ = 0;
+            save();
+            refresh_ids();
+            flash("View: " + db_.view().name);
+        }
+    } else if (key.code == KEY_ESC) {
+        scan_files();
+        set_mode(Mode::Files);
+    }
+}
+
+void DbApp::key_card(const Key &key)
+{
+    const int nf = static_cast<int>(db_.fields.size());
+    const int index = view_index_of(card_id_);
+    const int n = static_cast<int>(ids_.size());
+    if ((key.nav == KEY_UP || key.nav == KEY_DOWN) && nf) {
+        // フォームの並び (自由配置なら上から・左から) で前後の項目へ
+        const std::vector<int> order = db_.form_order();
+        const auto it = std::find(order.begin(), order.end(), card_sel_);
+        int pos = it == order.end() ? 0 : static_cast<int>(it - order.begin());
+        pos = std::clamp(pos + (key.nav == KEY_UP ? -1 : 1), 0, nf - 1);
+        card_sel_ = order[static_cast<size_t>(pos)];
+    } else if (key.nav == KEY_LEFT || key.nav == KEY_PAGEUP || key.nav == KEY_RIGHT || key.nav == KEY_PAGEDOWN) {
+        if (!n) return;
+        const bool back = key.nav == KEY_LEFT || key.nav == KEY_PAGEUP;
+        int next = index < 0 ? (back ? n - 1 : 0) : index + (back ? -1 : 1);
+        if (next < 0 || next >= n) {
+            flash(back ? "First record" : "Last record");
+            return;
+        }
+        drop_blank_record(card_id_);
+        card_id_ = ids_[static_cast<size_t>(std::clamp(next, 0, static_cast<int>(ids_.size()) - 1))];
+        list_sel_ = view_index_of(card_id_);
+    } else if (key.code == KEY_SPACE && !key.repeat) toggle_or_cycle(card_sel_);
+    else if (handle_common_record_keys(key)) return;
+    else if (key.repeat) return;
+    else if (key.code == KEY_ENTER) edit_field(card_sel_);
+    else if (key.code == KEY_F7) {
+        for (int i = 0; i < nf; ++i)
+            if (db_.fields[static_cast<size_t>(i)].type == FieldType::Note) {
+                edit_field(i);
+                break;
+            }
+    } else if (key.code == KEY_ESC || key.code == KEY_TAB || key.code == KEY_F4) {
+        const int id = card_id_;
+        drop_blank_record(id);
+        if (db_.record_by_id(id)) refresh_ids(id);
+        set_mode(Mode::List);
+    }
+}
+
+void DbApp::key_design(const Key &key)
+{
+    const int n = static_cast<int>(db_.fields.size());
+    const bool move_up = (key.nav == KEY_UP && key.shift) || key.code == KEY_U;
+    const bool move_down = (key.nav == KEY_DOWN && key.shift) || key.code == KEY_J;
+    if (move_up || move_down) {
+        if (design_sel_ < n && db_.move_field(db_.fields[static_cast<size_t>(design_sel_)].id, move_up ? -1 : 1)) {
+            design_sel_ += move_up ? -1 : 1;
+            save();
+        }
+    } else if (key.nav == KEY_UP) design_sel_ = std::max(0, design_sel_ - 1);
+    else if (key.nav == KEY_DOWN) design_sel_ = std::min(std::max(0, n - 1), design_sel_ + 1);
+    else if (key.repeat) return;
+    else if (key.code == KEY_ENTER && n) {
+        prop_field_id_ = db_.fields[static_cast<size_t>(design_sel_)].id;
+        prop_sel_ = 0;
+        set_mode(Mode::FieldProps);
+    } else if (key.code == KEY_A) add_field_prompt();
+    else if (key.code == KEY_L) open_form_editor(design_sel_);
+    else if (key.code == KEY_D || key.code == KEY_DELETE) delete_field();
+    else if (key.code == KEY_H || key.code == KEY_F1) show_help();
+    else if (key.code == KEY_ESC) {
+        refresh_ids();
+        set_mode(Mode::List);
+    }
+}
+
+void DbApp::key_field_props(const Key &key)
+{
+    const Field *f = db_.field_by_id(prop_field_id_);
+    if (!f) {
+        set_mode(Mode::Design);
+        return;
+    }
+    const bool has_extra = f->type == FieldType::Radio || f->type == FieldType::Category || f->type == FieldType::Number;
+    const int n = has_extra ? 4 : 3;
+    if (key.nav == KEY_UP) prop_sel_ = std::max(0, prop_sel_ - 1);
+    else if (key.nav == KEY_DOWN) prop_sel_ = std::min(n - 1, prop_sel_ + 1);
+    else if (key.repeat) return;
+    else if (key.code == KEY_ENTER) edit_field_prop(std::min(prop_sel_, n - 1));
+    else if (key.code == KEY_ESC) {
+        design_sel_ = std::max(0, db_.field_index(prop_field_id_));
+        set_mode(Mode::Design);
+    }
+}
+
+void DbApp::key_view_props(const Key &key)
+{
+    const int n = 7;
+    if (key.nav == KEY_UP) view_sel_ = std::max(0, view_sel_ - 1);
+    else if (key.nav == KEY_DOWN) view_sel_ = std::min(n - 1, view_sel_ + 1);
+    else if (key.repeat) return;
+    else if (key.code == KEY_ENTER) {
+        switch (view_sel_) {
+        case 0:
+            modals_->push<PromptModal>("View name", db_.view().name, [this](const std::string &t, std::string &e) {
+                if (trim(t).empty()) {
+                    e = "Enter a name";
+                    return false;
+                }
+                db_.view().name = trim(t);
+                save();
+                return true;
+            });
+            break;
+        case 1:
+            column_sel_ = 0;
+            set_mode(Mode::Columns);
+            break;
+        case 2:
+        case 3:
+        case 4: {
+            const int k = view_sel_ - 2;
+            if (k > static_cast<int>(db_.view().sort.size())) {
+                flash("Set sort key " + std::to_string(k) + " first", true);
+                break;
+            }
+            edit_sort_key(k);
+            break;
+        }
+        case 5: edit_filter(); break;
+        case 6:
+            if (db_.views.size() <= 1) {
+                flash("Cannot delete the last view", true);
+                break;
+            }
+            modals_->push<ConfirmModal>("Delete view \"" + db_.view().name + "\"?", [this] {
+                db_.views.erase(db_.views.begin() + db_.current_view);
+                db_.current_view = 0;
+                hscroll_ = 0;
+                save();
+                refresh_ids();
+                set_mode(Mode::List);
+            });
+            break;
+        }
+    } else if (key.code == KEY_H || key.code == KEY_F1) show_help();
+    else if (key.code == KEY_ESC) {
+        refresh_ids();
+        set_mode(Mode::List);
+        if (!filter_error_.empty()) flash("Filter error: " + filter_error_, true);
+    }
+}
+
+void DbApp::key_columns(const Key &key)
+{
+    View &v = db_.view();
+    const int n = static_cast<int>(v.columns.size());
+    const bool move_up = (key.nav == KEY_UP && key.shift) || key.code == KEY_U;
+    const bool move_down = (key.nav == KEY_DOWN && key.shift) || key.code == KEY_J;
+    if (move_up || move_down) {
+        const int j = column_sel_ + (move_up ? -1 : 1);
+        if (column_sel_ < n && j >= 0 && j < n) {
+            std::swap(v.columns[static_cast<size_t>(column_sel_)], v.columns[static_cast<size_t>(j)]);
+            column_sel_ = j;
+            save();
+        }
+    } else if (key.nav == KEY_UP) column_sel_ = std::max(0, column_sel_ - 1);
+    else if (key.nav == KEY_DOWN) column_sel_ = std::min(std::max(0, n - 1), column_sel_ + 1);
+    else if ((key.nav == KEY_LEFT || key.nav == KEY_RIGHT) && column_sel_ < n) {
+        int &w = v.columns[static_cast<size_t>(column_sel_)].width;
+        w = std::clamp(w + (key.nav == KEY_LEFT ? -1 : 1), 1, 40);
+        save();
+    } else if (key.repeat) return;
+    else if (key.code == KEY_ENTER && column_sel_ < n) {
+        modals_->push<PromptModal>("Column width (1-40 chars)", std::to_string(v.columns[static_cast<size_t>(column_sel_)].width),
+                                   [this](const std::string &text, std::string &error) {
+            const int w = std::atoi(trim(text).c_str());
+            if (w < 1 || w > 40) {
+                error = "Enter a number from 1 to 40";
+                return false;
+            }
+            db_.view().columns[static_cast<size_t>(column_sel_)].width = w;
+            save();
+            return true;
+        }, false);
+    } else if (key.code == KEY_A) {
+        std::vector<MenuItem> items;
+        std::vector<int> ids;
+        for (const auto &f : db_.fields) {
+            bool used = false;
+            for (const auto &c : v.columns) used |= c.field_id == f.id;
+            if (used) continue;
+            items.push_back({f.name, field_type_name(f.type)});
+            ids.push_back(f.id);
+        }
+        if (items.empty()) {
+            flash("All fields are already shown");
+            return;
+        }
+        modals_->push<MenuModal>("Column to add", items, [this, ids](int index) {
+            const Field *f = db_.field_by_id(ids[static_cast<size_t>(index)]);
+            View &view = db_.view();
+            const int at = std::min(column_sel_ + 1, static_cast<int>(view.columns.size()));
+            view.columns.insert(view.columns.begin() + at, Column{f->id, f->width});
+            column_sel_ = at;
+            save();
+        });
+    } else if ((key.code == KEY_D || key.code == KEY_DELETE) && column_sel_ < n) {
+        if (n <= 1) {
+            flash("Keep at least one column", true);
+            return;
+        }
+        v.columns.erase(v.columns.begin() + column_sel_);
+        column_sel_ = std::min(column_sel_, n - 2);
+        save();
+    } else if (key.code == KEY_ESC) {
+        hscroll_ = 0;
+        set_mode(Mode::ViewProps);
+    }
+}
+
+void DbApp::key_clips(const Key &key)
+{
+    const int n = static_cast<int>(db_.clips.size());
+    auto edit_text = [this](int index) {
+        const Clip &c = db_.clips[static_cast<size_t>(index)];
+        modals_->push<EditorModal>("Clip \"" + c.name + "\"  [Field] inserts its value", c.text,
+                                   [this, index](const std::string &text) {
+            if (index < static_cast<int>(db_.clips.size())) db_.clips[static_cast<size_t>(index)].text = text;
+            save();
+        });
+    };
+    if (key.nav == KEY_UP) clip_sel_ = std::max(0, clip_sel_ - 1);
+    else if (key.nav == KEY_DOWN) clip_sel_ = std::min(std::max(0, n - 1), clip_sel_ + 1);
+    else if (key.repeat) return;
+    else if (key.code == KEY_ENTER && n) edit_text(clip_sel_);
+    else if (key.code == KEY_A) {
+        modals_->push<PromptModal>("New clip name", "", [this, edit_text](const std::string &t, std::string &e) {
+            if (trim(t).empty()) {
+                e = "Enter a name";
+                return false;
+            }
+            std::string tmpl;
+            for (const auto &f : db_.fields) tmpl += f.name + ": [" + f.name + "]\n";
+            db_.clips.push_back({trim(t), tmpl});
+            clip_sel_ = static_cast<int>(db_.clips.size()) - 1;
+            save();
+            edit_text(clip_sel_);
+            return true;
+        });
+    } else if (key.code == KEY_R && n) {
+        modals_->push<PromptModal>("Clip name", db_.clips[static_cast<size_t>(clip_sel_)].name,
+                                   [this](const std::string &t, std::string &e) {
+            if (trim(t).empty()) {
+                e = "Enter a name";
+                return false;
+            }
+            db_.clips[static_cast<size_t>(clip_sel_)].name = trim(t);
+            save();
+            return true;
+        });
+    } else if ((key.code == KEY_D || key.code == KEY_DELETE) && n) {
+        modals_->push<ConfirmModal>("Delete clip \"" + db_.clips[static_cast<size_t>(clip_sel_)].name + "\"?", [this] {
+            db_.clips.erase(db_.clips.begin() + clip_sel_);
+            clip_sel_ = std::max(0, std::min(clip_sel_, static_cast<int>(db_.clips.size()) - 1));
+            save();
+        });
+    } else if (key.code == KEY_L && n) {
+        show_clip(db_.clips[static_cast<size_t>(clip_sel_)]);
+    } else if (key.code == KEY_ESC) {
+        set_mode(clips_return_ == Mode::Card && db_.record_by_id(card_id_) ? Mode::Card : Mode::List);
+    }
+}
+
+// ---- 描画 -------------------------------------------------------------------
+
+void DbApp::render_files()
+{
+    std::string dir = data_dir_;
+    const char *home = std::getenv("HOME");
+    if (home && *home && dir.rfind(home, 0) == 0) dir = "~" + dir.substr(std::string(home).size());
+    panel_.set_header({{"Database", 200}, {"Modified", 0}}, dir);
+    panel_.set_rows(static_cast<int>(files_.size()), [this](int i) {
+        const std::string &name = files_[static_cast<size_t>(i)];
+        return Row{{name.substr(0, name.size() - 4), 200}, {file_mtime(db_path(name)), 0}};
+    }, files_sel_, -1, "No databases (N:New)");
+    panel_.set_hint("Ent:Open N:New I:From CSV D:Delete Esc:Quit");
+}
+
+void DbApp::render_list()
+{
+    const View &v = db_.view();
+    Row header;
+    std::vector<const Field *> fields;
+    std::vector<int> widths;
+    for (size_t c = static_cast<size_t>(hscroll_); c < v.columns.size(); ++c) {
+        const Field *f = db_.field_by_id(v.columns[c].field_id);
+        if (!f) continue;
+        const int w = col_px(v.columns[c].width);
+        fields.push_back(f);
+        widths.push_back(w);
+        header.push_back({f->name, w, f->type == FieldType::Number});
+    }
+    std::string right = v.name + " " + std::to_string(ids_.empty() ? 0 : list_sel_ + 1) + "/" +
+                        std::to_string(ids_.size());
+    if (hscroll_ > 0) right = "◀ " + right;
+    panel_.set_header(header, right);
+    panel_.set_rows(static_cast<int>(ids_.size()), [&](int i) {
+        Row row;
+        const Record *r = db_.record_by_id(ids_[static_cast<size_t>(i)]);
+        for (size_t c = 0; c < fields.size(); ++c) {
+            const std::string raw = r ? db_.value(*r, fields[c]->id) : "";
+            std::string text = display_value(*fields[c], raw);
+            if (fields[c]->type == FieldType::Check) text = raw.empty() ? "" : "✓";
+            row.push_back({text, widths[c], fields[c]->type == FieldType::Number});
+        }
+        return row;
+    }, list_sel_, -1, v.filter.empty() ? "No records (A:Add)" : "No matching records");
+    panel_.set_hint("Ent:Card A:Add S:Find V:View G:Design M:Menu");
+}
+
+void DbApp::render_card()
+{
+    const Record *r = db_.record_by_id(card_id_);
+    if (!r) {
+        mode_ = Mode::List;
+        render_list();
+        return;
+    }
+    const int index = view_index_of(card_id_);
+    const std::string pos = index < 0 ? "New/not in view" : std::to_string(index + 1) + "/" + std::to_string(ids_.size());
+    panel_.set_header({{"Card", 60}, {pos, 0}}, db_.view().name);
+    const std::string hint = entry_mode_ ? "New record  Esc:Finish" : "Ent:Edit Spc:Toggle ←→:Prev/Next A:Add Esc:List";
+    if (db_.custom_form) {
+        panel_.set_rows(0, [](int) { return Row{}; }, -1);
+        if (card_sel_ >= 0 && card_sel_ < static_cast<int>(db_.fields.size())) {
+            const FormPos &p = db_.fields[static_cast<size_t>(card_sel_)].form;
+            scroll_form_to(p.y, p.h);
+        }
+        draw_form(r, false, card_sel_);
+        panel_.set_hint(hint);
+        return;
+    }
+    const int label_w = 70;
+    panel_.set_rows(static_cast<int>(db_.fields.size()), [&](int i) {
+        const Field &f = db_.fields[static_cast<size_t>(i)];
+        std::string value = display_value(f, db_.value(*r, f.id));
+        if (f.type == FieldType::Note) {
+            const std::string raw = db_.value(*r, f.id);
+            if (raw.empty()) value = "(no note)";
+        }
+        return Row{{f.name, label_w}, {value, 0}};
+    }, card_sel_, 1);
+    panel_.set_hint(hint);
+}
+
+void DbApp::render_design()
+{
+    panel_.set_header({{"Field", 110}, {"Type", 62}, {"Wid", 26, true}, {"Options", 0}}, "");
+    panel_.set_rows(static_cast<int>(db_.fields.size()), [&](int i) {
+        const Field &f = db_.fields[static_cast<size_t>(i)];
+        std::string extra;
+        for (const auto &o : f.options) extra += (extra.empty() ? "" : ";") + o;
+        if (f.type == FieldType::Number && f.decimals >= 0) extra = std::to_string(f.decimals) + " dec.";
+        return Row{{f.name, 110}, {field_type_name(f.type), 62}, {std::to_string(f.width), 26, true}, {" " + extra, 0}};
+    }, design_sel_, -1, "No fields (A:Add)");
+    panel_.set_hint("Ent:Edit A:Add D:Del U/J:Move L:Form Esc");
+}
+
+void DbApp::render_field_props()
+{
+    const Field *f = db_.field_by_id(prop_field_id_);
+    if (!f) return;
+    panel_.set_header({{"Field settings", 0}}, f->name);
+    std::vector<Row> rows;
+    rows.push_back({{"Name", 90}, {f->name, 0}});
+    rows.push_back({{"Type", 90}, {field_type_name(f->type), 0}});
+    rows.push_back({{"List width", 90}, {std::to_string(f->width) + " chars", 0}});
+    if (f->type == FieldType::Radio || f->type == FieldType::Category) {
+        std::string opts;
+        for (const auto &o : f->options) opts += (opts.empty() ? "" : "; ") + o;
+        rows.push_back({{"Options", 90}, {opts.empty() ? "(none)" : opts, 0}});
+    } else if (f->type == FieldType::Number) {
+        rows.push_back({{"Decimals", 90}, {f->decimals < 0 ? "as typed" : std::to_string(f->decimals), 0}});
+    }
+    prop_sel_ = std::min(prop_sel_, static_cast<int>(rows.size()) - 1);
+    panel_.set_rows(rows, prop_sel_, 1);
+    panel_.set_hint("Ent:Change  Esc:Field list");
+}
+
+void DbApp::render_view_props()
+{
+    const View &v = db_.view();
+    panel_.set_header({{"View settings", 0}}, v.name);
+    std::string cols;
+    for (const auto &c : v.columns)
+        if (const Field *f = db_.field_by_id(c.field_id)) cols += (cols.empty() ? "" : ", ") + f->name;
+    std::vector<Row> rows;
+    rows.push_back({{"Name", 84}, {v.name, 0}});
+    rows.push_back({{"Columns", 84}, {cols, 0}});
+    for (int k = 0; k < 3; ++k) {
+        std::string s = "(none)";
+        if (k < static_cast<int>(v.sort.size()))
+            if (const Field *f = db_.field_by_id(v.sort[static_cast<size_t>(k)].field_id))
+                s = f->name + (v.sort[static_cast<size_t>(k)].descending ? "  ▼desc" : "  ▲asc");
+        rows.push_back({{"Sort " + std::to_string(k + 1), 84}, {s, 0}});
+    }
+    rows.push_back({{"Filter", 84}, {v.filter.empty() ? "(all)" : v.filter, 0}});
+    rows.push_back({{"", 84}, {"Delete this view", 0}});
+    panel_.set_rows(rows, view_sel_, 1);
+    panel_.set_hint(filter_error_.empty() ? "Ent:Change  Esc:List  (" + std::to_string(ids_.size()) + " records)"
+                                          : "Filter error: " + filter_error_);
+}
+
+void DbApp::render_columns()
+{
+    const View &v = db_.view();
+    panel_.set_header({{"Columns (left to right)", 200}, {"Width", 50, true}}, v.name);
+    panel_.set_rows(static_cast<int>(v.columns.size()), [&](int i) {
+        const Column &c = v.columns[static_cast<size_t>(i)];
+        const Field *f = db_.field_by_id(c.field_id);
+        return Row{{f ? f->name : "?", 200}, {std::to_string(c.width), 50, true}};
+    }, column_sel_, 1);
+    panel_.set_hint("←→:Width Ent:Set A:Add D:Del U/J:Move Esc:Back");
+}
+
+void DbApp::render_clips()
+{
+    panel_.set_header({{"Smart clip", 110}, {"Text", 0}}, "");
+    panel_.set_rows(static_cast<int>(db_.clips.size()), [&](int i) {
+        const Clip &c = db_.clips[static_cast<size_t>(i)];
+        std::string preview = c.text;
+        std::replace(preview.begin(), preview.end(), '\n', ' ');
+        return Row{{c.name, 110}, {preview, 0}};
+    }, clip_sel_, -1, "No clips (A:Add)");
+    panel_.set_hint("Ent:Edit L:Run A:Add R:Rename D:Del Esc:Back");
+}
+
+} // namespace cpzdb

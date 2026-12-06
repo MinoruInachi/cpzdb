@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=CPZDB
+Exec=/usr/share/APPLaunch/bin/cpzdb
+Terminal=false
+Icon=share/images/cpzdb_100.png
+Type=Application
