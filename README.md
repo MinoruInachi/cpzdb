@@ -30,6 +30,7 @@ On first launch the app creates an English sample database, "Books" (8 public-do
 
 As is customary on the CardputerZero, `F` `X` `Z` `C` act as ↑ ↓ ← →
 (they type normal letters while you are entering text). Press `H` at any time for help.
+`Fn+J` (or Ctrl+Alt+S) saves a screenshot to `~/Pictures/Screenshots/`, as in the launcher.
 
 **List**
 

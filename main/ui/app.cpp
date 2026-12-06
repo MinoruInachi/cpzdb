@@ -2,6 +2,7 @@
 #include "app.hpp"
 
 #include "filter.hpp"
+#include "hal_lvgl_bsp.h"
 #include "input_keys.h"
 #include "keyboard_input.h"
 
@@ -68,6 +69,17 @@ std::string type_hint(const Field &f)
     }
 }
 
+// ランチャーと同じスクリーンショットのキー: SysRq / Print (Fn+J など)、Ctrl+Alt+S。
+// 外部アプリの実行中はランチャーがキーを受け取らないので、アプリ側で撮る。
+bool is_screenshot_key(const key_item &item)
+{
+    constexpr uint32_t kKeyPrint = 210; // linux/input-event-codes.h の KEY_PRINT
+    if (item.key_state != KBD_KEY_PRESSED) return false;
+    if (item.key_code == KEY_SYSRQ || item.key_code == kKeyPrint) return true;
+    const bool ctrl = (item.mods & KBD_MOD_CTRL) != 0, alt = (item.mods & KBD_MOD_ALT) != 0;
+    return item.key_code == KEY_S && ctrl && alt;
+}
+
 Key make_key(const key_item &item)
 {
     Key k;
@@ -85,6 +97,7 @@ const char *kHelp =
     "■ General\n"
     " Arrow keys: also F X Z C\n"
     " M: Menu  H: Help  Esc: Back\n"
+    " Fn+J or Ctrl+Alt+S: screenshot\n"
     "\n"
     "■ List\n"
     " ↑↓ select  ←→ scroll columns\n"
@@ -243,6 +256,10 @@ void DbApp::keyboard_cb(lv_event_t *event)
 void DbApp::on_keyboard(const key_item &item)
 {
     if (item.key_state == KBD_KEY_RELEASED) return;
+    if (is_screenshot_key(item)) {
+        take_screenshot();
+        return;
+    }
     const Key key = make_key(item);
     if (!modals_->dispatch(key)) {
         switch (mode_) {
@@ -258,6 +275,30 @@ void DbApp::on_keyboard(const key_item &item)
         }
     }
     modals_->collect_garbage();
+    render();
+}
+
+void DbApp::take_screenshot()
+{
+    // 画面はこのキーを受ける前の状態のまま。保存してから結果を表示する。
+    const char *home = std::getenv("HOME");
+    const std::string dir = std::string(home && *home ? home : "/tmp") + "/Pictures/Screenshots";
+    int result = -1;
+    std::string saved;
+    try {
+        cp0_signal_screenshot_api({"Save", dir}, [&](int code, std::string data) {
+            result = code;
+            if (code == 0) saved = std::move(data);
+        });
+    } catch (...) {
+        result = -1;
+    }
+    if (result == 0 && !saved.empty()) {
+        const size_t slash = saved.find_last_of('/');
+        flash("Saved ~/Pictures/Screenshots/" + (slash == std::string::npos ? saved : saved.substr(slash + 1)));
+    } else {
+        flash("Screenshot failed", true);
+    }
     render();
 }
 

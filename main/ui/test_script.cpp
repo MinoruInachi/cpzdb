@@ -37,7 +37,7 @@ uint32_t key_code(const std::string &name)
         {"left", KEY_LEFT}, {"right", KEY_RIGHT}, {"tab", KEY_TAB}, {"space", KEY_SPACE},
         {"bs", KEY_BACKSPACE}, {"del", KEY_DELETE}, {"slash", KEY_SLASH},
         {"minus", KEY_MINUS}, {"equal", KEY_EQUAL}, {"lbracket", KEY_LEFTBRACE}, {"rbracket", KEY_RIGHTBRACE},
-        {"comma", KEY_COMMA}, {"dot", KEY_DOT},
+        {"comma", KEY_COMMA}, {"dot", KEY_DOT}, {"sysrq", KEY_SYSRQ},
         {"a", KEY_A}, {"b", KEY_B}, {"c", KEY_C}, {"d", KEY_D}, {"e", KEY_E}, {"f", KEY_F},
         {"g", KEY_G}, {"h", KEY_H}, {"i", KEY_I}, {"j", KEY_J}, {"k", KEY_K}, {"l", KEY_L},
         {"m", KEY_M}, {"n", KEY_N}, {"o", KEY_O}, {"p", KEY_P}, {"q", KEY_Q}, {"r", KEY_R},

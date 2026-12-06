@@ -28,6 +28,7 @@ private:
     // ---- 共通 ----
     static void keyboard_cb(lv_event_t *event);
     void on_keyboard(const key_item &item);
+    void take_screenshot();
     void set_mode(Mode mode);
     void render();
     void update_title();

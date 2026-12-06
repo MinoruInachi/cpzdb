@@ -30,6 +30,7 @@ CardputerZero のランチャー (APPLaunch) から「CPZDB」として起動し
 
 CardputerZero の慣例どおり、`F` `X` `Z` `C` が ↑ ↓ ← → の代わりになります
 (文字入力中は通常の文字)。`H` でいつでもヘルプを表示できます。
+`Fn+J` (または Ctrl+Alt+S) で、ランチャーと同じく `~/Pictures/Screenshots/` にスクリーンショットを保存します。
 
 **一覧**
 
