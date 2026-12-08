@@ -2,6 +2,7 @@
 #include "filter.hpp"
 
 #include <cctype>
+#include <cstdint>
 #include <cstring>
 #include <utility>
 #include <vector>

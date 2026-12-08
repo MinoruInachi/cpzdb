@@ -37,10 +37,29 @@ jobs:
   build:
     name: Build and publish
     runs-on: ubuntu-latest
+    # Same distribution as the development machine (Debian 13, GCC 14), so the
+    # compiler and its headers match what the code is built and tested with.
+    container: debian:trixie
     timeout-minutes: 60
     permissions:
       contents: write
+    defaults:
+      run:
+        shell: bash
     steps:
+    # git must be installed before checkout so that submodules can be fetched.
+    - name: Install build tools
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        apt-get update
+        apt-get install -y --no-install-recommends \
+          ca-certificates git curl unzip zstd file dpkg-dev gh \
+          g++ gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libfreetype-dev libpng-dev \
+          scons python3-parse python3-requests python3-tqdm
+        g++ --version | head -n1
+        aarch64-linux-gnu-g++ --version | head -n1
+
     - name: Resolve tag and version
       id: version
       shell: bash
@@ -73,16 +92,10 @@ jobs:
 
     - name: Initialize SDK submodule
       working-directory: launcher
-      run: git submodule update --init --depth=1 SDK
-
-    - name: Install cross-compilation toolchain
       run: |
-        sudo apt-get update
-        sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
-          dpkg-dev file libfreetype-dev libpng-dev
-
-    - name: Install Python build dependencies
-      run: pip install scons parse requests tqdm
+        # The container runs as root on a workspace owned by the runner user.
+        git config --global --add safe.directory '*'
+        git submodule update --init --depth=1 SDK
 
     - name: Read SDK BSP version
       id: sdk
