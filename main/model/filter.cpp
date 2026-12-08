@@ -2,6 +2,8 @@
 #include "filter.hpp"
 
 #include <cctype>
+#include <cstring>
+#include <utility>
 #include <vector>
 
 namespace cpzdb {
@@ -30,70 +32,123 @@ struct Token
     Node::Op op = Node::Op::Eq;
 };
 
-bool is_word_break(char c)
+// IME をオンにしたまま打った全角の記号・空白も、対応する半角の記号として扱う。
+// 位置 i の文字が記号なら半角の記号 (≦ などは 2 文字) を返し、len にバイト数を入れる。
+// 記号でなければ空文字列 (len はその文字のバイト数)。
+std::string symbol_at(const std::string &s, size_t i, size_t &len)
 {
-    return c == ' ' || c == '\t' || c == '(' || c == ')' || c == '[' || c == '"' || c == '=' ||
-           c == '<' || c == '>' || c == '!' || c == '&' || c == '|' || c == ':';
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c < 0x80) {
+        len = 1;
+        switch (c) {
+        case ' ': case '\t': case '\n': case '\r': case '(': case ')': case '[': case ']': case '"':
+        case '=': case '<': case '>': case '!': case '&': case '|': case ':':
+            return std::string(1, static_cast<char>(c));
+        default: return "";
+        }
+    }
+    len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+    if (i + len > s.size()) len = s.size() - i;
+    if (len != 3) return "";
+    const uint32_t cp = ((c & 0x0Fu) << 12) | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6) |
+                        (static_cast<unsigned char>(s[i + 2]) & 0x3Fu);
+    switch (cp) {
+    case 0x3000: return " ";
+    case 0x201C: case 0x201D: return "\"";
+    case 0x2266: return "<=";
+    case 0x2267: return ">=";
+    case 0x2260: return "<>";
+    default: break;
+    }
+    if (cp >= 0xFF01 && cp <= 0xFF5E) {
+        const char a = static_cast<char>(cp - 0xFF01 + 0x21);
+        if (std::strchr("()[]\"=<>!&|:", a)) return std::string(1, a);
+    }
+    return "";
+}
+
+bool is_space(const std::string &sym)
+{
+    return sym == " " || sym == "\t" || sym == "\n" || sym == "\r";
+}
+
+bool is_word_break(const std::string &sym)
+{
+    return !sym.empty() && sym != "]";
 }
 
 bool tokenize(const std::string &s, std::vector<Token> &out, std::string &error)
 {
     size_t i = 0;
     while (i < s.size()) {
-        char c = s[i];
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-            ++i;
+        size_t len = 1;
+        const std::string sym = symbol_at(s, i, len);
+        if (is_space(sym)) {
+            i += len;
             continue;
         }
         Token t;
-        if (c == '(') { t.type = Tok::LParen; ++i; }
-        else if (c == ')') { t.type = Tok::RParen; ++i; }
-        else if (c == '&') { t.type = Tok::And; ++i; }
-        else if (c == '|') { t.type = Tok::Or; ++i; }
-        else if (c == '[') {
-            size_t end = s.find(']', i + 1);
-            if (end == std::string::npos) {
+        if (sym == "(") { t.type = Tok::LParen; i += len; }
+        else if (sym == ")") { t.type = Tok::RParen; i += len; }
+        else if (sym == "&") { t.type = Tok::And; i += len; }
+        else if (sym == "|") { t.type = Tok::Or; i += len; }
+        else if (sym == "[") {
+            size_t j = i + len, n = 1;
+            while (j < s.size() && symbol_at(s, j, n) != "]") j += n;
+            if (j >= s.size()) {
                 error = "missing ]";
                 return false;
             }
             t.type = Tok::Field;
-            t.text = trim(s.substr(i + 1, end - i - 1));
-            i = end + 1;
-        } else if (c == '"') {
-            std::string text;
-            ++i;
-            while (i < s.size() && s[i] != '"') text += s[i++];
-            if (i >= s.size()) {
+            t.text = trim(s.substr(i + len, j - i - len));
+            i = j + n;
+        } else if (sym == "\"") {
+            size_t j = i + len, n = 1;
+            while (j < s.size() && symbol_at(s, j, n) != "\"") j += n;
+            if (j >= s.size()) {
                 error = "unclosed \"";
                 return false;
             }
-            ++i;
             t.type = Tok::Word;
-            t.text = text;
-        } else if (c == '=' || c == '<' || c == '>' || c == '!' || c == ':') {
+            t.text = s.substr(i + len, j - i - len);
+            i = j + n;
+        } else if (sym == "<=" || sym == ">=" || sym == "<>") {
             t.type = Tok::Op;
-            char n = i + 1 < s.size() ? s[i + 1] : '\0';
-            if (c == '=') { t.op = Node::Op::Eq; i += (n == '=') ? 2 : 1; }
-            else if (c == ':') { t.op = Node::Op::Contains; ++i; }
-            else if (c == '!' && n == '=') { t.op = Node::Op::Ne; i += 2; }
-            else if (c == '!') { t.type = Tok::Not; ++i; }
-            else if (c == '<' && n == '>') { t.op = Node::Op::Ne; i += 2; }
-            else if (c == '<' && n == '=') { t.op = Node::Op::Le; i += 2; }
-            else if (c == '<') { t.op = Node::Op::Lt; ++i; }
-            else if (c == '>' && n == '=') { t.op = Node::Op::Ge; i += 2; }
-            else { t.op = Node::Op::Gt; ++i; }
+            t.op = sym == "<=" ? Node::Op::Le : sym == ">=" ? Node::Op::Ge : Node::Op::Ne;
+            i += len;
+        } else if (sym == "=" || sym == "<" || sym == ">" || sym == "!" || sym == ":") {
+            t.type = Tok::Op;
+            const char c = sym[0];
+            size_t nlen = 0;
+            const std::string next = i + len < s.size() ? symbol_at(s, i + len, nlen) : "";
+            const char n = next.size() == 1 ? next[0] : '\0';
+            if (c == '=') { t.op = Node::Op::Eq; i += len + (n == '=' ? nlen : 0); }
+            else if (c == ':') { t.op = Node::Op::Contains; i += len; }
+            else if (c == '!' && n == '=') { t.op = Node::Op::Ne; i += len + nlen; }
+            else if (c == '!') { t.type = Tok::Not; i += len; }
+            else if (c == '<' && n == '>') { t.op = Node::Op::Ne; i += len + nlen; }
+            else if (c == '<' && n == '=') { t.op = Node::Op::Le; i += len + nlen; }
+            else if (c == '<') { t.op = Node::Op::Lt; i += len; }
+            else if (c == '>' && n == '=') { t.op = Node::Op::Ge; i += len + nlen; }
+            else { t.op = Node::Op::Gt; i += len; }
         } else {
-            size_t start = i;
-            while (i < s.size() && !is_word_break(s[i])) ++i;
+            // 語 (] 単独も語の一部として扱う)
+            const size_t start = i;
+            while (i < s.size()) {
+                size_t n = 1;
+                if (is_word_break(symbol_at(s, i, n))) break;
+                i += n;
+            }
             t.text = s.substr(start, i - start);
-            const std::string upper = [&] {
-                std::string u = t.text;
-                for (char &ch : u) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-                return u;
-            }();
-            if (upper == "AND") t.type = Tok::And;
-            else if (upper == "OR") t.type = Tok::Or;
-            else if (upper == "NOT") t.type = Tok::Not;
+            // 全角の ＊ ？ もワイルドカードにする (引用符で囲んだ語はそのまま)
+            for (const auto &[wide, ascii] : {std::pair<const char *, char>{"\xEF\xBC\x8A", '*'},
+                                              std::pair<const char *, char>{"\xEF\xBC\x9F", '?'}}) {
+                for (size_t p = t.text.find(wide); p != std::string::npos; p = t.text.find(wide, p + 1))
+                    t.text.replace(p, 3, 1, ascii);
+            }
+            if (equals_ci(t.text, "and")) t.type = Tok::And;
+            else if (equals_ci(t.text, "or")) t.type = Tok::Or;
+            else if (equals_ci(t.text, "not")) t.type = Tok::Not;
             else t.type = Tok::Word;
         }
         out.push_back(std::move(t));
@@ -255,7 +310,7 @@ bool eval_compare(const Node &n, const Field &field, const std::string &raw)
         if (n.op == Node::Op::Eq || n.op == Node::Op::Ne) {
             bool equal = wildcard ? wildcard_match_ci(n.value, value)
                                   : (n.value_normalized ? compare_values(field, value, n.value) == 0
-                                                        : to_lower_ascii(value) == to_lower_ascii(n.value));
+                                                        : equals_ci(value, n.value));
             // 空値と比較値の比較: compare_values は空を先頭扱いにするだけなので明示的に
             if (n.value_normalized && value.empty() != n.value.empty()) equal = false;
             result = equal;

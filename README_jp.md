@@ -1,5 +1,7 @@
 # cpzdb — カード型データベース for M5Stack CardputerZero
 
+[English](./README.md)
+
 M5Stack CardputerZero 向けに作成した カード型データベースアプリです。
 CardputerZero のランチャー (APPLaunch) から「CPZDB」として起動します。
 
@@ -111,6 +113,9 @@ F5 クリップ、F6 ビュー、F7 ノート、F8 削除、F9 設計、F10 メ�
 dog                       どこかのフィールドに「dog」を含む
 NOT ... / AND / OR / ( )  ! & | も使える。語を並べただけなら AND
 ```
+
+抽出条件の入力欄では日本語入力が使えます。IME をオンにしたまま打った全角の記号・空白
+(`［都市］＝東京＊　ＯＲ　…`) も半角と同じに扱い、全角と半角の英数字は区別しません。
 
 ## スマートクリップ
 

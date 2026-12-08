@@ -130,6 +130,8 @@ std::string join_categories(const std::vector<std::string> &values);
 std::string to_lower_ascii(const std::string &s);
 std::string trim(const std::string &s);
 bool contains_ci(const std::string &haystack, const std::string &needle);
+// 大文字小文字・全角半角の英数字を区別せずに等しいか
+bool equals_ci(const std::string &a, const std::string &b);
 // * と ? のワイルドカード照合 (大文字小文字を区別しない, UTF-8 対応)
 bool wildcard_match_ci(const std::string &pattern, const std::string &text);
 // 表示幅 (半角=1, 全角=2) と、その幅に収まるよう切り詰めた文字列

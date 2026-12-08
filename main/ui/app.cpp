@@ -963,7 +963,7 @@ void DbApp::edit_filter()
         refresh_ids();
         flash(std::to_string(ids_.size()) + " records match");
         return true;
-    }, false);
+    });
     p.set_note("e.g. [Author]=Nat* AND NOT [Read]  (H:Help)");
 }
 

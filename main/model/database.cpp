@@ -345,6 +345,15 @@ bool contains_ci(const std::string &haystack, const std::string &needle)
     return std::search(h.begin(), h.end(), n.begin(), n.end()) != h.end();
 }
 
+bool equals_ci(const std::string &a, const std::string &b)
+{
+    std::vector<uint32_t> x = to_codepoints(a), y = to_codepoints(b);
+    if (x.size() != y.size()) return false;
+    for (size_t i = 0; i < x.size(); ++i)
+        if (fold(x[i]) != fold(y[i])) return false;
+    return true;
+}
+
 bool wildcard_match_ci(const std::string &pattern, const std::string &text)
 {
     std::vector<uint32_t> p = to_codepoints(pattern), t = to_codepoints(text);
@@ -615,9 +624,9 @@ int Database::field_index(int id) const
 
 const Field *Database::field_by_name(const std::string &name) const
 {
-    const std::string key = to_lower_ascii(trim(name));
+    const std::string key = trim(name);
     for (const auto &f : fields)
-        if (to_lower_ascii(f.name) == key) return &f;
+        if (equals_ci(f.name, key)) return &f;
     return nullptr;
 }
 

@@ -164,6 +164,37 @@ static void test_filters()
     CHECK(!err.empty());
     CHECK_EQ(count_filter(db, "([Author] = x", &err), size_t(8));
     CHECK(!err.empty());
+
+    // 日本語の抽出条件 (IME で入力したもの)
+    Database jp = make_empty_database("jp");
+    Field &city = jp.add_field("都市", FieldType::Text);
+    Field &memo = jp.add_field("備考", FieldType::Text);
+    const int city_id = city.id, memo_id = memo.id;
+    const char *rows[][2] = {{"東京都", "本社"}, {"大阪府", "支店"}, {"東京都", "倉庫"}, {"ＡＢＣ市", "支店"}};
+    for (auto &r : rows) {
+        Record &rec = jp.add_record();
+        rec.values[city_id] = r[0];
+        rec.values[memo_id] = r[1];
+    }
+    CHECK_EQ(count_filter(jp, "[都市] = 東京都"), size_t(2));
+    CHECK_EQ(count_filter(jp, "[都市] = 東京*"), size_t(2));
+    CHECK_EQ(count_filter(jp, "[都市] : 京"), size_t(2));
+    CHECK_EQ(count_filter(jp, "支店"), size_t(2));
+    CHECK_EQ(count_filter(jp, "東京 倉庫"), size_t(1));
+    CHECK_EQ(count_filter(jp, "[都市] = abc市"), size_t(1));
+    CHECK_EQ(count_filter(jp, "NOT [備考] = 支店"), size_t(2));
+    // 全角の記号・空白 (IME をオンにしたまま打った場合)
+    CHECK_EQ(count_filter(jp, "［都市］＝東京都"), size_t(2));
+    CHECK_EQ(count_filter(jp, "東京　倉庫"), size_t(1));
+    CHECK_EQ(count_filter(jp, "［備考］：支　ＯＲ　［備考］＝倉庫"), size_t(3));
+    CHECK_EQ(count_filter(jp, "[都市] = \"東京都\""), size_t(2));
+    CHECK_EQ(count_filter(jp, "[都市] = ”東京都”"), size_t(2));
+    CHECK_EQ(count_filter(jp, "［都市］＝東京＊"), size_t(2));
+    CHECK_EQ(count_filter(jp, "［都市］＝？？府"), size_t(1));
+    CHECK_EQ(count_filter(jp, "［都市］＜＞東京都"), size_t(2));
+    CHECK_EQ(count_filter(jp, "！［備考］＝支店"), size_t(2));
+    CHECK_EQ(count_filter(jp, "（東京　｜　大阪）　＆　支店"), size_t(1));
+    CHECK_EQ(count_filter(jp, "[都市] = \"東京＊\""), size_t(0));
 }
 
 static void test_sort_and_views()

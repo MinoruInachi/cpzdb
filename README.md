@@ -115,6 +115,10 @@ dog                       some field contains "dog"
 NOT ... / AND / OR / ( )  ! & | also work; words side by side mean AND
 ```
 
+Japanese input works in the filter box. Full-width symbols and spaces typed with the IME on
+(`［都市］＝東京＊　ＯＲ　…`) are treated like their half-width forms, and full-width letters and
+digits match half-width ones.
+
 ## Smart clips
 
 `[field name]` in the template is replaced with the record's value (`[today]` is today's date).
