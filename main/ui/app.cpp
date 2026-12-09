@@ -21,11 +21,28 @@ namespace {
 
 volatile std::sig_atomic_t g_quit = 0;
 
-constexpr const char *kExt = ".cdb";
-
 bool ends_with(const std::string &s, const std::string &suffix)
 {
     return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+// データベースの拡張子 (.cdx: インデックス付き形式 / .cdb: JSON 形式)
+bool is_db_file(const std::string &name)
+{
+    return ends_with(name, file_format_extension(FileFormat::Indexed)) ||
+           ends_with(name, file_format_extension(FileFormat::Json));
+}
+
+std::string strip_ext(const std::string &name)
+{
+    const size_t dot = name.find_last_of('.');
+    return dot == std::string::npos ? name : name.substr(0, dot);
+}
+
+bool file_exists(const std::string &path)
+{
+    struct stat st{};
+    return stat(path.c_str(), &st) == 0;
 }
 
 void mkdir_p(const std::string &path)
@@ -145,7 +162,11 @@ const char *kHelp =
     " and A writes every record in the view.\n"
     "\n"
     "■ Files\n"
-    " Data is saved automatically to ~/cpzdb/*.cdb (JSON).\n"
+    " Data is saved automatically to ~/cpzdb.\n"
+    " *.cdx: indexed format (new files); a change\n"
+    " writes only that record.\n"
+    " *.cdb: JSON format of earlier versions;\n"
+    " stays JSON. Menu converts between the two.\n"
     " CSV import/export also uses ~/cpzdb.\n";
 
 } // namespace
@@ -234,7 +255,7 @@ DbApp::~DbApp()
         const Record *r = db_.record_by_id(card_id_);
         if (r && r->values.empty()) {
             db_.remove_record(card_id_);
-            db_.save(path_);
+            store_.save_record(db_, card_id_);
         }
     }
     lv_obj_remove_event_cb_with_user_data(root_screen_, keyboard_cb, this);
@@ -357,7 +378,7 @@ void DbApp::scan_files()
     if (DIR *dir = opendir(data_dir_.c_str())) {
         while (dirent *e = readdir(dir)) {
             const std::string name = e->d_name;
-            if (name[0] != '.' && ends_with(name, kExt)) files_.push_back(name);
+            if (name[0] != '.' && is_db_file(name)) files_.push_back(name);
         }
         closedir(dir);
     }
@@ -369,7 +390,7 @@ bool DbApp::open_file(const std::string &path, bool quiet)
 {
     Database db;
     std::string error;
-    if (!db.load(path, &error)) {
+    if (!store_.open(path, db, &error)) {
         if (!quiet) flash(error, true);
         return false;
     }
@@ -396,7 +417,46 @@ void DbApp::save()
 {
     if (!has_db_) return;
     std::string error;
-    if (!db_.save(path_, &error)) flash(error, true);
+    if (!store_.save(db_, &error)) flash(error, true);
+}
+
+void DbApp::save_record(int record_id)
+{
+    if (!has_db_) return;
+    std::string error;
+    if (!store_.save_record(db_, record_id, &error)) flash(error, true);
+}
+
+void DbApp::convert_format()
+{
+    const FileFormat to = store_.format() == FileFormat::Json ? FileFormat::Indexed : FileFormat::Json;
+    // 拡張子も形式に合わせる (Books.cdb <-> Books.cdx)
+    const std::string new_path = strip_ext(path_) + file_format_extension(to);
+    const size_t slash = new_path.find_last_of('/');
+    const std::string new_name = slash == std::string::npos ? new_path : new_path.substr(slash + 1);
+    if (new_path != path_ && file_exists(new_path)) {
+        flash(new_name + " already exists", true);
+        return;
+    }
+    const std::string title = std::string("Convert to ") + (to == FileFormat::Json ? "JSON" : "indexed") +
+                              " format (" + new_name + ")?";
+    modals_->push<ConfirmModal>(title, [this, to, new_path, new_name] {
+        std::string error;
+        if (!store_.convert(db_, to, new_path, &error)) {
+            flash(error, true);
+            return;
+        }
+        path_ = new_path;
+        remember_last();
+        scan_files();
+        flash("Saved as " + new_name);
+    });
+}
+
+bool DbApp::db_exists(const std::string &stem) const
+{
+    return file_exists(db_path(stem + file_format_extension(FileFormat::Indexed))) ||
+           file_exists(db_path(stem + file_format_extension(FileFormat::Json)));
 }
 
 std::string DbApp::sanitize_filename(const std::string &title) const
@@ -411,10 +471,10 @@ std::string DbApp::sanitize_filename(const std::string &title) const
 void DbApp::create_database(const std::string &title, Database db)
 {
     db.title = title;
-    const std::string name = sanitize_filename(title) + kExt;
+    const std::string name = sanitize_filename(title) + file_format_extension(FileFormat::Indexed);
     const std::string path = db_path(name);
     std::string error;
-    if (!db.save(path, &error)) {
+    if (!store_.create(path, db, FileFormat::Indexed, &error)) {
         flash(error, true);
         return;
     }
@@ -430,8 +490,7 @@ void DbApp::prompt_new_database()
             error = "Enter a name";
             return false;
         }
-        struct stat st{};
-        if (stat(db_path(sanitize_filename(title) + kExt).c_str(), &st) == 0) {
+        if (db_exists(sanitize_filename(title))) {
             error = "A file with that name exists";
             return false;
         }
@@ -478,7 +537,7 @@ void DbApp::choose_csv(bool into_current)
             return;
         }
         std::string title = name.substr(0, name.size() - 4);
-        if (std::ifstream(db_path(sanitize_filename(title) + kExt)).good()) title += "_csv";
+        if (db_exists(sanitize_filename(title))) title += "_csv";
         Database db;
         db.title = title;
         const int n = db.import_csv(db_path(name), &error);
@@ -554,7 +613,7 @@ void DbApp::duplicate_record()
     const int id = current_record_id();
     if (!id) return;
     const int copy = db_.duplicate_record(id);
-    save();
+    save_record(copy);
     refresh_ids(copy);
     if (mode_ == Mode::Card) card_id_ = copy;
     flash("Record duplicated");
@@ -574,7 +633,7 @@ void DbApp::delete_record()
     modals_->push<ConfirmModal>("Delete record \"" + fit_width(label, 24) + "\"?", [this, id] {
         int index = view_index_of(id);
         db_.remove_record(id);
-        save();
+        save_record(id);
         refresh_ids(-1);
         if (index < 0) index = list_sel_;
         list_sel_ = std::clamp(index, 0, std::max(0, static_cast<int>(ids_.size()) - 1));
@@ -591,7 +650,7 @@ void DbApp::drop_blank_record(int record_id)
     const Record *r = db_.record_by_id(record_id);
     if (r && r->values.empty()) {
         db_.remove_record(record_id);
-        save();
+        save_record(record_id);
         refresh_ids(-1);
     }
 }
@@ -720,6 +779,8 @@ void DbApp::show_main_menu()
     add("Export CSV (this view)", "", [this] { export_csv(true); });
     add("Export CSV (all fields)", "", [this] { export_csv(false); });
     add("Import CSV (append)", "", [this] { choose_csv(true); });
+    add(store_.format() == FileFormat::Json ? "Convert to indexed format" : "Convert to JSON format",
+        std::string("now ") + file_format_name(store_.format()), [this] { convert_format(); });
     add("Rename database", "", [this] {
         modals_->push<PromptModal>("Database name", db_.title, [this](const std::string &t, std::string &e) {
             if (trim(t).empty()) {
@@ -757,7 +818,7 @@ void DbApp::commit_field(int field_index, const std::string &raw)
     Record *r = db_.record_by_id(card_id_);
     if (!r || field_index < 0 || field_index >= static_cast<int>(db_.fields.size())) return;
     db_.set_raw(*r, db_.fields[static_cast<size_t>(field_index)].id, raw);
-    save();
+    save_record(card_id_);
     refresh_ids(card_id_);
 }
 
@@ -1204,8 +1265,11 @@ void DbApp::key_files(const Key &key)
         const std::string name = files_[static_cast<size_t>(files_sel_)];
         modals_->push<ConfirmModal>("Delete \"" + name + "\"?", [this, name] {
             const std::string path = db_path(name);
+            if (path == path_) {
+                store_.close();
+                has_db_ = false;
+            }
             std::remove(path.c_str());
-            if (path == path_) has_db_ = false;
             scan_files();
             flash("Deleted");
         });
@@ -1523,7 +1587,9 @@ void DbApp::render_files()
     panel_.set_header({{"Database", 200}, {"Modified", 0}}, dir);
     panel_.set_rows(static_cast<int>(files_.size()), [this](int i) {
         const std::string &name = files_[static_cast<size_t>(i)];
-        return Row{{name.substr(0, name.size() - 4), 200}, {file_mtime(db_path(name)), 0}};
+        // JSON 形式 (.cdb) のファイルには印を付ける
+        const bool json = ends_with(name, file_format_extension(FileFormat::Json));
+        return Row{{strip_ext(name) + (json ? " (JSON)" : ""), 200}, {file_mtime(db_path(name)), 0}};
     }, files_sel_, -1, "No databases (N:New)");
     panel_.set_hint("Ent:Open N:New I:From CSV D:Delete Esc:Quit");
 }

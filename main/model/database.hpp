@@ -200,8 +200,9 @@ public:
 
     std::string render_clip(const Clip &clip, const Record &record) const;
 
-    // 保存 / 読み込み (JSON)
-    std::string to_json() const;
+    // 保存 / 読み込み (JSON)。with_records=false ならレコード以外 (スキーマ) だけを書く。
+    // インデックス付き形式 (storage.hpp) はスキーマ部分にこの JSON を使う。
+    std::string to_json(bool with_records = true) const;
     bool from_json(const std::string &text, std::string *error = nullptr);
     bool save(const std::string &path, std::string *error = nullptr) const;
     bool load(const std::string &path, std::string *error = nullptr);

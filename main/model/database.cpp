@@ -923,7 +923,7 @@ std::string Database::render_clip(const Clip &clip, const Record &record) const
 
 // ---- JSON -----------------------------------------------------------------
 
-std::string Database::to_json() const
+std::string Database::to_json(bool with_records) const
 {
     Json root = Json::object();
     root.set("format", "cpzdb");
@@ -931,7 +931,7 @@ std::string Database::to_json() const
     root.set("title", title);
     root.set("current_view", current_view);
     root.set("next_field_id", next_field_id);
-    root.set("next_record_id", next_record_id);
+    if (with_records) root.set("next_record_id", next_record_id);
 
     Json jfields = Json::array();
     for (const auto &f : fields) {
@@ -1017,6 +1017,7 @@ std::string Database::to_json() const
         jclips.push(jc);
     }
     root.set("clips", jclips);
+    if (!with_records) return root.dump(1);
 
     Json jrecords = Json::array();
     for (const auto &r : records) {

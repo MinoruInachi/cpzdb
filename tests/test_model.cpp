@@ -3,9 +3,11 @@
 #include "database.hpp"
 #include "filter.hpp"
 #include "json.hpp"
+#include "storage.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <string>
 #include <unistd.h>
 
@@ -382,6 +384,231 @@ static void test_form()
     CHECK_EQ(sample.fields[static_cast<size_t>(order[2])].name, std::string("Published"));
 }
 
+static std::string temp_path()
+{
+    char tmpl[] = "/tmp/cpzdb_test_XXXXXX";
+    const int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    close(fd);
+    return tmpl;
+}
+
+static long file_size_of(const std::string &path)
+{
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    return static_cast<long>(in.tellg());
+}
+
+static void test_storage()
+{
+    std::string err;
+    const std::string path = temp_path();
+    Database db = make_sample_database();
+
+    // 作成して別のインスタンスで読み戻す
+    DbStorage st;
+    CHECK(st.create(path, db, FileFormat::Indexed, &err));
+    FileFormat fmt = FileFormat::Json;
+    CHECK(detect_file_format(path, fmt, &err));
+    CHECK(fmt == FileFormat::Indexed);
+    {
+        DbStorage other;
+        Database back;
+        CHECK(other.open(path, back, &err));
+        CHECK(other.format() == FileFormat::Indexed);
+        CHECK_EQ(back.to_json(), db.to_json());
+    }
+
+    // 1 件だけ変えると 1 件だけ書く
+    const int id3 = db.records[2].id;
+    db.set_raw(*db.record_by_id(id3), db.fields[0].id, "Changed title");
+    CHECK(st.save(db, &err));
+    CHECK_EQ(st.last_save().records_written, 1);
+    CHECK(!st.last_save().schema_written);
+    CHECK(st.save(db, &err)); // 変更なしなら何も書かない
+    CHECK_EQ(st.last_save().records_written, 0);
+
+    // インデックスで 1 件だけ読む (チェックポイント前の追記分も反映される)
+    {
+        IndexedFile f;
+        CHECK(f.open(path, &err));
+        CHECK(!f.recovered());
+        CHECK_EQ(f.record_count(), db.records.size());
+        CHECK(f.pending_chunks() > 0);
+        Record r;
+        CHECK(f.read_record(id3, r, &err));
+        CHECK_EQ(r.values[db.fields[0].id], std::string("Changed title"));
+        CHECK(!f.read_record(9999, r));
+    }
+
+    // 追加・削除・スキーマ変更
+    Record &added = db.add_record();
+    db.set_raw(added, db.fields[0].id, "New book");
+    const int added_id = added.id;
+    const int removed_id = db.records[0].id;
+    db.remove_record(removed_id);
+    CHECK(st.save(db, &err));
+    CHECK_EQ(st.last_save().records_written, 1);
+    CHECK_EQ(st.last_save().records_removed, 1);
+    db.title = "Renamed";
+    CHECK(st.save(db, &err));
+    CHECK(st.last_save().schema_written);
+    CHECK_EQ(st.last_save().records_written, 0);
+    {
+        DbStorage other;
+        Database back;
+        CHECK(other.open(path, back, &err));
+        CHECK_EQ(back.to_json(), db.to_json());
+        CHECK(!back.record_by_id(removed_id));
+        CHECK(back.add_record().id > added_id);
+    }
+
+    // save_record: 指定の 1 件だけ
+    db.set_raw(*db.record_by_id(added_id), db.fields[1].id, "Someone");
+    db.title = "Not saved yet";
+    CHECK(st.save_record(db, added_id, &err));
+    CHECK_EQ(st.last_save().records_written, 1);
+    CHECK(!st.last_save().schema_written);
+    db.title = "Renamed";
+
+    // 並び順の変更はインデックスに残る
+    std::swap(db.records[0], db.records[1]);
+    CHECK(st.save(db, &err));
+    CHECK_EQ(st.last_save().records_written, 0);
+    {
+        IndexedFile f;
+        CHECK(f.open(path, &err));
+        CHECK_EQ(f.record_ids()[0], db.records[0].id);
+        CHECK_EQ(f.pending_chunks(), 0);
+    }
+
+    // フィールドを消すと、読み込み時に値も消える
+    const int author = db.field_by_name("Author")->id;
+    db.remove_field(author);
+    CHECK(st.save(db, &err));
+    {
+        DbStorage other;
+        Database back;
+        CHECK(other.open(path, back, &err));
+        CHECK_EQ(back.to_json(), db.to_json());
+    }
+
+    // 書きかけの末尾は捨てて開ける
+    st.close();
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::app);
+        out.write("R\0\0\0\x05\0\0\0\xff\0\0\0gar", 15); // 長さ 255 と書いたのに途中で切れたチャンク
+    }
+    {
+        DbStorage other;
+        Database back;
+        CHECK(other.open(path, back, &err));
+        CHECK_EQ(back.to_json(), db.to_json());
+        CHECK(other.indexed() && other.indexed()->pending_chunks() == 0); // 開いたときに索引を作り直した
+    }
+
+    // ヘッダーが壊れていても先頭から読み直して復元する
+    {
+        std::fstream io(path, std::ios::binary | std::ios::in | std::ios::out);
+        io.seekp(16);
+        io.write("\xFF\xFF\xFF\xFF", 4);
+    }
+    {
+        IndexedFile f;
+        CHECK(f.open(path, &err));
+        CHECK(f.recovered());
+        CHECK_EQ(f.record_count(), db.records.size());
+    }
+    CHECK(st.open(path, db, &err));
+    CHECK_EQ(db.title, std::string("Renamed"));
+
+    // 古いチャンクが溜まるとコンパクションする
+    const int big = db.records[0].id;
+    bool compacted = false;
+    for (int i = 0; i < 200 && !compacted; ++i) {
+        db.set_raw(*db.record_by_id(big), db.fields[0].id, std::string(1000, static_cast<char>('a' + i % 26)));
+        CHECK(st.save(db, &err));
+        compacted = st.last_save().compacted;
+    }
+    CHECK(compacted);
+    CHECK(file_size_of(path) < 32 * 1024);
+    {
+        DbStorage other;
+        Database back;
+        CHECK(other.open(path, back, &err));
+        CHECK_EQ(back.to_json(), db.to_json());
+    }
+    st.close();
+    std::remove(path.c_str());
+}
+
+static void test_storage_json_compat()
+{
+    std::string err;
+    const std::string path = temp_path();
+    Database db = make_sample_database();
+    CHECK(db.save(path, &err)); // 従来の JSON 形式
+
+    DbStorage st;
+    Database loaded;
+    CHECK(st.open(path, loaded, &err));
+    CHECK(st.format() == FileFormat::Json);
+    CHECK_EQ(loaded.to_json(), db.to_json());
+    CHECK(!st.indexed());
+
+    // JSON のファイルは JSON のまま保存する
+    loaded.title = "Still JSON";
+    CHECK(st.save(loaded, &err));
+    FileFormat fmt = FileFormat::Indexed;
+    CHECK(detect_file_format(path, fmt, &err));
+    CHECK(fmt == FileFormat::Json);
+    Database plain;
+    CHECK(plain.load(path, &err));
+    CHECK_EQ(plain.title, std::string("Still JSON"));
+
+    // 形式を変換して往復する (拡張子も変わり、元のファイルは消える)
+    CHECK_EQ(std::string(file_format_extension(FileFormat::Json)), std::string(".cdb"));
+    CHECK_EQ(std::string(file_format_extension(FileFormat::Indexed)), std::string(".cdx"));
+    const std::string ipath = path + file_format_extension(FileFormat::Indexed);
+    CHECK(st.convert(loaded, FileFormat::Indexed, ipath, &err));
+    CHECK_EQ(st.path(), ipath);
+    CHECK(!std::ifstream(path).good());
+    CHECK(detect_file_format(ipath, fmt, &err) && fmt == FileFormat::Indexed);
+    CHECK(!plain.load(ipath, &err)); // 古い版 (JSON のみ) では読めない
+    Database back;
+    {
+        DbStorage other;
+        CHECK(other.open(ipath, back, &err));
+        CHECK_EQ(back.to_json(), loaded.to_json());
+    }
+    CHECK(st.convert(loaded, FileFormat::Json, path, &err));
+    CHECK(!std::ifstream(ipath).good());
+    CHECK(detect_file_format(path, fmt, &err) && fmt == FileFormat::Json);
+    CHECK(plain.load(path, &err));
+    CHECK_EQ(plain.to_json(), loaded.to_json());
+
+    // どちらでもないファイル
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << "hello";
+    }
+    CHECK(!detect_file_format(path, fmt, &err));
+    CHECK(!st.open(path, loaded, &err));
+    std::remove(path.c_str());
+
+    // レコードの符号化
+    Record r;
+    r.id = 5;
+    r.values[1] = "abc";
+    r.values[3] = std::string("x\0y", 3);
+    r.values[4] = "";
+    Record d;
+    CHECK(decode_record(encode_record(r), d));
+    CHECK_EQ(d.values.size(), size_t(2));
+    CHECK_EQ(d.values[3], std::string("x\0y", 3));
+    CHECK(!decode_record(std::string("\x02\0\0\0", 4), d));
+}
+
 int main()
 {
     test_normalize();
@@ -394,6 +621,8 @@ int main()
     test_clip();
     test_save_load();
     test_csv();
+    test_storage();
+    test_storage_json_compat();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

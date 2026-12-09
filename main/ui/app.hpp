@@ -3,6 +3,7 @@
 #pragma once
 
 #include "database.hpp"
+#include "storage.hpp"
 #include "ui_app_page.hpp"
 #include "widgets.hpp"
 
@@ -41,12 +42,15 @@ private:
     void scan_files();
     bool open_file(const std::string &path, bool quiet = false);
     void save();
+    void save_record(int record_id); // 1 件だけ書く (インデックス付き形式なら追記のみ)
+    void convert_format();
     void remember_last();
     void create_database(const std::string &title, Database db);
     void prompt_new_database();
     void choose_csv(bool into_current);
     void export_csv(bool view_only);
     std::string sanitize_filename(const std::string &title) const;
+    bool db_exists(const std::string &stem) const; // .cdx か .cdb がある
 
     // ---- レコード ----
     void refresh_ids(int keep_record_id = 0);
@@ -139,6 +143,7 @@ private:
     std::string data_dir_;
     std::string path_;
     Database db_;
+    DbStorage store_;
     bool has_db_ = false;
     Mode mode_ = Mode::Files;
     Mode clips_return_ = Mode::List;
