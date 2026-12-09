@@ -95,6 +95,22 @@ void step(lv_timer_t *)
         std::string cmd;
         in >> cmd;
         if (cmd.empty() || cmd[0] == '#') continue;
+        if (cmd == "keys") {
+            // 複数のキーをまとめて入れてから読ませる。先のキーで始まった長い処理の途中で
+            // 後のキーが読まれる (Esc での中断の確認用)。
+            std::string name;
+            while (in >> name) {
+                const uint32_t code = key_code(name);
+                if (!code) std::printf("[cpzdb test] unknown key %s\n", name.c_str());
+                cp0_keyboard_inject(code, KBD_KEY_PRESSED, 0);
+                cp0_keyboard_inject(code, KBD_KEY_RELEASED, 0);
+            }
+            for (lv_indev_t *indev = lv_indev_get_next(nullptr); indev; indev = lv_indev_get_next(indev))
+                if (lv_indev_get_type(indev) == LV_INDEV_TYPE_KEYPAD)
+                    for (int i = 0; i < 8; ++i) lv_indev_read(indev);
+            g_wait_until = now + 80;
+            return;
+        }
         if (cmd == "key") {
             std::string name, mod;
             in >> name >> mod;

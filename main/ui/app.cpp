@@ -7,6 +7,7 @@
 #include "keyboard_input.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cerrno>
 #include <csignal>
 #include <cstdlib>
@@ -167,6 +168,7 @@ const char *kHelp =
     " writes only that record.\n"
     " *.cdb: JSON format of earlier versions;\n"
     " stays JSON. Menu converts between the two.\n"
+    " Esc cancels a long operation (Working... box).\n"
     " CSV import/export also uses ~/cpzdb.\n";
 
 } // namespace
@@ -255,9 +257,12 @@ DbApp::~DbApp()
         const Record *r = db_.record_by_id(card_id_);
         if (r && r->values.empty()) {
             db_.remove_record(card_id_);
-            store_.save_record(db_, card_id_);
+            store_.save(db_);
         }
     }
+    if (has_db_) remember_view();
+    if (progress_timer_) lv_timer_delete(progress_timer_);
+    if (progress_box_) lv_obj_delete(progress_box_);
     lv_obj_remove_event_cb_with_user_data(root_screen_, keyboard_cb, this);
     modals_.reset();
     cp0_keyboard_set_lvgl_keypad_intercept(0);
@@ -276,7 +281,16 @@ void DbApp::keyboard_cb(lv_event_t *event)
 
 void DbApp::on_keyboard(const key_item &item)
 {
+    if (polling_keys_) {
+        // 長い処理の途中 (poll_keys から): Esc で中断を求めるだけで、ほかのキーは捨てる
+        if (item.key_state == KBD_KEY_PRESSED && item.key_code == KEY_ESC && polling_cancellable_)
+            cancel_requested_ = true;
+        return;
+    }
     if (item.key_state == KBD_KEY_RELEASED) return;
+    // 新しい操作: 前の操作の中断要求は持ち越さない
+    cancel_requested_ = false;
+    db_.reset_cancel();
     if (is_screenshot_key(item)) {
         take_screenshot();
         return;
@@ -386,8 +400,85 @@ void DbApp::scan_files()
     files_sel_ = std::clamp(files_sel_, 0, std::max(0, static_cast<int>(files_.size()) - 1));
 }
 
+void DbApp::remember_view()
+{
+    // 大きなデータベースで並べ替え・抽出したビューは、結果を保存して次に開くときに使う
+    store_.save(db_);
+    if (filter_error_.empty() && !view_incomplete_) store_.save_view(db_, db_.view(), ids_);
+}
+
+void DbApp::poll_keys(bool cancellable)
+{
+    // 処理中はイベントループが回らないので、キーボードの読み出し関数を直接呼んで溜まったキーを
+    // 取り出す (cp0 の読み出し関数が LV_EVENT_KEYBOARD を送り、on_keyboard に届く)。
+    // lv_indev_read() を入れ子で呼ぶと LVGL の入力処理の状態が崩れるので使わない。
+    polling_keys_ = true;
+    polling_cancellable_ = cancellable;
+    for (lv_indev_t *indev = lv_indev_get_next(nullptr); indev; indev = lv_indev_get_next(indev)) {
+        if (lv_indev_get_type(indev) != LV_INDEV_TYPE_KEYPAD) continue;
+        const lv_indev_read_cb_t read = lv_indev_get_read_cb(indev);
+        if (!read) continue;
+        for (int i = 0; i < 64; ++i) {
+            lv_indev_data_t data{};
+            read(indev, &data);
+            if (!data.continue_reading) break;
+        }
+    }
+    polling_keys_ = false;
+}
+
+bool DbApp::show_progress(uint64_t done, uint64_t total, bool cancellable)
+{
+    poll_keys(cancellable);
+    // 処理が 0.3 秒を超えたら、0.2 秒ごとに進み具合を表示する
+    using clock = std::chrono::steady_clock;
+    const auto now = clock::now();
+    if (now - progress_last_ > std::chrono::seconds(1)) progress_start_ = now; // 新しい処理
+    progress_last_ = now;
+    if (cancel_requested_ && cancellable) return false;
+    if (now - progress_start_ < std::chrono::milliseconds(300) ||
+        now - progress_drawn_ < std::chrono::milliseconds(200))
+        return true;
+    progress_drawn_ = now;
+    const int percent = total ? static_cast<int>(done * 100 / total) : 0;
+    // 入力欄などのモーダルの上にも見えるよう、最前面の層に出す
+    if (!progress_box_) {
+        progress_box_ = lv_obj_create(lv_layer_top());
+        lv_obj_remove_style_all(progress_box_);
+        lv_obj_remove_flag(progress_box_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_size(progress_box_, 220, kRowH + 12);
+        lv_obj_align(progress_box_, LV_ALIGN_CENTER, 0, 10);
+        lv_obj_set_style_bg_color(progress_box_, lv_color_hex(theme::kBar), 0);
+        lv_obj_set_style_bg_opa(progress_box_, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(progress_box_, 2, 0);
+        progress_label_ = lv_label_create(progress_box_);
+        lv_obj_set_style_text_font(progress_label_, fonts_.body(), 0);
+        lv_obj_set_style_text_color(progress_label_, lv_color_hex(theme::kBarInk), 0);
+        lv_obj_center(progress_label_);
+    }
+    const std::string text = "Working... " + std::to_string(std::min(percent, 100)) + "%" +
+                             (cancellable ? "  Esc:Cancel" : "");
+    lv_label_set_text(progress_label_, text.c_str());
+    lv_obj_center(progress_label_);
+    lv_obj_remove_flag(progress_box_, LV_OBJ_FLAG_HIDDEN);
+    // 処理が終わってイベントループに戻ったら消す (処理中はタイマーが動かない)
+    if (!progress_timer_) {
+        progress_timer_ = lv_timer_create(
+            [](lv_timer_t *timer) {
+                auto *self = static_cast<DbApp *>(lv_timer_get_user_data(timer));
+                self->progress_timer_ = nullptr;
+                if (self->progress_box_) lv_obj_add_flag(self->progress_box_, LV_OBJ_FLAG_HIDDEN);
+            },
+            0, this);
+        lv_timer_set_repeat_count(progress_timer_, 1);
+    }
+    lv_refr_now(nullptr);
+    return true;
+}
+
 bool DbApp::open_file(const std::string &path, bool quiet)
 {
+    if (has_db_ && path != path_) remember_view();
     Database db;
     std::string error;
     if (!store_.open(path, db, &error)) {
@@ -395,6 +486,9 @@ bool DbApp::open_file(const std::string &path, bool quiet)
         return false;
     }
     db_ = std::move(db);
+    db_.progress_hook = [this](uint64_t done, uint64_t total, bool cancellable) {
+        return show_progress(done, total, cancellable);
+    };
     path_ = path;
     has_db_ = true;
     list_sel_ = 0;
@@ -420,12 +514,6 @@ void DbApp::save()
     if (!store_.save(db_, &error)) flash(error, true);
 }
 
-void DbApp::save_record(int record_id)
-{
-    if (!has_db_) return;
-    std::string error;
-    if (!store_.save_record(db_, record_id, &error)) flash(error, true);
-}
 
 void DbApp::convert_format()
 {
@@ -474,6 +562,11 @@ void DbApp::create_database(const std::string &title, Database db)
     const std::string name = sanitize_filename(title) + file_format_extension(FileFormat::Indexed);
     const std::string path = db_path(name);
     std::string error;
+    // 保存先を新しいファイルに切り替える前に、開いているデータベースを書き終えて閉じる
+    if (has_db_) {
+        remember_view();
+        has_db_ = false;
+    }
     if (!store_.create(path, db, FileFormat::Indexed, &error)) {
         flash(error, true);
         return;
@@ -531,22 +624,29 @@ void DbApp::choose_csv(bool into_current)
                 flash(error, true);
                 return;
             }
+            const bool cancelled = db_.cancelled();
             save();
             refresh_ids();
-            flash(std::to_string(n) + " records imported");
+            flash((cancelled ? "Cancelled: " : "") + std::to_string(n) + " records imported", cancelled);
             return;
         }
         std::string title = name.substr(0, name.size() - 4);
         if (db_exists(sanitize_filename(title))) title += "_csv";
-        Database db;
-        db.title = title;
-        const int n = db.import_csv(db_path(name), &error);
+        // 先に空のデータベースを作って開き、そこへ取り込む (取り込み中も少しずつ書き出すので、
+        // CSV がメモリより大きくてもよい)
+        Database empty;
+        empty.title = title;
+        create_database(title, std::move(empty));
+        if (!has_db_) return;
+        const int n = db_.import_csv(db_path(name), &error);
         if (n < 0) {
             flash(error, true);
             return;
         }
-        create_database(title, std::move(db));
-        flash(std::to_string(n) + " records imported");
+        const bool cancelled = db_.cancelled();
+        save();
+        refresh_ids();
+        flash((cancelled ? "Cancelled: " : "") + std::to_string(n) + " records imported", cancelled);
     });
 }
 
@@ -565,11 +665,29 @@ void DbApp::export_csv(bool view_only)
 
 // ---- レコード ---------------------------------------------------------------
 
+void DbApp::refresh_record(int record_id, bool select)
+{
+    // 1 件だけ並びに入れ直す (全レコードを読み直さない)
+    db_.ensure_view();
+    db_.update_view_ids(db_.view(), ids_, record_id);
+    if (select) {
+        const int index = view_index_of(record_id);
+        if (index >= 0) list_sel_ = index;
+    }
+    list_sel_ = std::clamp(list_sel_, 0, std::max(0, static_cast<int>(ids_.size()) - 1));
+}
+
 void DbApp::refresh_ids(int keep_record_id)
 {
     if (!keep_record_id) keep_record_id = current_record_id();
     db_.ensure_view();
     ids_ = db_.view_record_ids(db_.view(), &filter_error_);
+    view_incomplete_ = db_.cancelled();
+    if (view_incomplete_) {
+        // 中断したときは抽出・並べ替えをしていない並びを出す
+        filter_error_.clear();
+        flash("Cancelled: showing all records unsorted", true);
+    }
     if (keep_record_id) {
         const int index = view_index_of(keep_record_id);
         if (index >= 0) list_sel_ = index;
@@ -601,7 +719,7 @@ void DbApp::add_record()
     }
     if (mode_ == Mode::Card) drop_blank_record(card_id_);
     const int id = db_.add_record().id;
-    refresh_ids(id);
+    refresh_record(id);
     entry_mode_ = true;
     open_card(id);
     card_sel_ = 0;
@@ -613,8 +731,8 @@ void DbApp::duplicate_record()
     const int id = current_record_id();
     if (!id) return;
     const int copy = db_.duplicate_record(id);
-    save_record(copy);
-    refresh_ids(copy);
+    save();
+    refresh_record(copy);
     if (mode_ == Mode::Card) card_id_ = copy;
     flash("Record duplicated");
 }
@@ -633,8 +751,8 @@ void DbApp::delete_record()
     modals_->push<ConfirmModal>("Delete record \"" + fit_width(label, 24) + "\"?", [this, id] {
         int index = view_index_of(id);
         db_.remove_record(id);
-        save_record(id);
-        refresh_ids(-1);
+        save();
+        refresh_record(id, false);
         if (index < 0) index = list_sel_;
         list_sel_ = std::clamp(index, 0, std::max(0, static_cast<int>(ids_.size()) - 1));
         if (mode_ == Mode::Card) {
@@ -650,8 +768,8 @@ void DbApp::drop_blank_record(int record_id)
     const Record *r = db_.record_by_id(record_id);
     if (r && r->values.empty()) {
         db_.remove_record(record_id);
-        save_record(record_id);
-        refresh_ids(-1);
+        save();
+        refresh_record(record_id, false);
     }
 }
 
@@ -678,10 +796,8 @@ void DbApp::find_next()
     }
     int start = mode_ == Mode::Card ? view_index_of(card_id_) : list_sel_;
     if (start < 0) start = n - 1;
-    for (int k = 1; k <= n; ++k) {
-        const int index = (start + k) % n;
-        const Record *r = db_.record_by_id(ids_[static_cast<size_t>(index)]);
-        if (!r || !db_.record_contains(*r, find_text_)) continue;
+    const int index = db_.find_record(ids_, start, find_text_);
+    if (const Record *r = index >= 0 ? db_.record_by_id(ids_[static_cast<size_t>(index)]) : nullptr) {
         list_sel_ = index;
         if (mode_ == Mode::Card) {
             card_id_ = r->id;
@@ -695,7 +811,7 @@ void DbApp::find_next()
         else flash("Found: " + find_text_ + "  (N:Next)");
         return;
     }
-    flash("Not found: " + find_text_, true);
+    flash(db_.cancelled() ? "Cancelled" : "Not found: " + find_text_, true);
 }
 
 void DbApp::run_clip_menu()
@@ -729,8 +845,13 @@ void DbApp::show_clip(const Clip &clip)
         }
         if (key.code == KEY_A) {
             std::string all;
-            for (int id : ids_)
-                if (const Record *rec = db_.record_by_id(id)) all += db_.render_clip(copy, *rec) + "\n\n";
+            if (!db_.for_each_record(ids_, [&](const Record &rec) {
+                    all += db_.render_clip(copy, rec) + "\n\n";
+                    return true;
+                })) {
+                flash(db_.cancelled() ? "Cancelled" : "Read error", true);
+                return true;
+            }
             append_clip_file(all, std::to_string(ids_.size()) + " records");
             return true;
         }
@@ -815,11 +936,11 @@ void DbApp::open_card(int record_id)
 
 void DbApp::commit_field(int field_index, const std::string &raw)
 {
-    Record *r = db_.record_by_id(card_id_);
+    const Record *r = db_.record_by_id(card_id_);
     if (!r || field_index < 0 || field_index >= static_cast<int>(db_.fields.size())) return;
     db_.set_raw(*r, db_.fields[static_cast<size_t>(field_index)].id, raw);
-    save_record(card_id_);
-    refresh_ids(card_id_);
+    save();
+    refresh_record(card_id_);
 }
 
 void DbApp::after_field_commit(int field_index)
@@ -842,7 +963,7 @@ void DbApp::after_field_commit(int field_index)
 
 void DbApp::toggle_or_cycle(int field_index)
 {
-    Record *r = db_.record_by_id(card_id_);
+    const Record *r = db_.record_by_id(card_id_);
     if (!r || field_index < 0 || field_index >= static_cast<int>(db_.fields.size())) return;
     const Field &f = db_.fields[static_cast<size_t>(field_index)];
     const std::string cur = db_.value(*r, f.id);
@@ -859,7 +980,7 @@ void DbApp::toggle_or_cycle(int field_index)
 
 void DbApp::edit_field(int field_index)
 {
-    Record *r = db_.record_by_id(card_id_);
+    const Record *r = db_.record_by_id(card_id_);
     if (!r || field_index < 0 || field_index >= static_cast<int>(db_.fields.size())) return;
     const Field field = db_.fields[static_cast<size_t>(field_index)];
     const std::string cur = db_.value(*r, field.id);
@@ -1081,24 +1202,30 @@ void DbApp::delete_field()
 void DbApp::change_field_type(Field &field, FieldType type)
 {
     if (field.type == type) return;
+    // 途中でやめると値の型が混ざるので中断させない
+    const Database::NoCancelScope no_cancel(db_);
     field.type = type;
     if (type != FieldType::Note) field.form.h = 1;
     // ラジオ/カテゴリにしたときは既存の値を選択肢にする
     if ((type == FieldType::Radio || type == FieldType::Category) && field.options.empty()) {
-        for (const auto &r : db_.records)
+        db_.for_each_record([&](const Record &r) {
             for (const auto &v : split_categories(db_.value(r, field.id)))
                 if (std::find(field.options.begin(), field.options.end(), v) == field.options.end() &&
                     field.options.size() < 32)
                     field.options.push_back(v);
+            return field.options.size() < 32;
+        });
     }
     int failed = 0;
-    for (auto &r : db_.records) {
+    // 1 件ずつ読んで直す。変えたレコードが溜まると途中で書き出される (flush_hook)。
+    db_.for_each_record([&](const Record &r) {
         const std::string raw = db_.value(r, field.id);
-        if (raw.empty()) continue;
+        if (raw.empty()) return true;
         std::string out;
-        if (normalize_value(field, raw, out)) db_.set_raw(r, field.id, out);
-        else ++failed;
-    }
+        if (!normalize_value(field, raw, out)) ++failed;
+        else if (out != raw) db_.set_raw(r, field.id, out);
+        return true;
+    });
     save();
     refresh_ids();
     if (failed) flash(std::to_string(failed) + " values could not be converted (kept as is)", true);
@@ -1347,7 +1474,7 @@ void DbApp::key_card(const Key &key)
     } else if (key.code == KEY_ESC || key.code == KEY_TAB || key.code == KEY_F4) {
         const int id = card_id_;
         drop_blank_record(id);
-        if (db_.record_by_id(id)) refresh_ids(id);
+        if (db_.record_by_id(id)) refresh_record(id);
         set_mode(Mode::List);
     }
 }

@@ -3,8 +3,13 @@
 // LVGL に依存しないので tests/ で単体テストできる。
 #pragma once
 
+#include <cstdint>
+#include <cstdio>
+#include <functional>
 #include <map>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace cpzdb {
@@ -121,6 +126,9 @@ bool normalize_value(const Field &field, const std::string &input, std::string &
 std::string display_value(const Field &field, const std::string &raw);
 // 並べ替え用比較 (<0, 0, >0)。空値は常に先頭。
 int compare_values(const Field &field, const std::string &a, const std::string &b);
+// バイト列の比較 (memcmp 順) が compare_values の順になるキー。
+// 複数を連結しても前の値の比較が優先されるよう、終端付きで符号化する。descending なら順を逆にする。
+void append_sort_key(std::string &out, const Field &field, const std::string &raw, bool descending = false);
 
 std::vector<std::string> split_categories(const std::string &value);
 std::string join_categories(const std::vector<std::string> &values);
@@ -143,12 +151,51 @@ std::string now_time_string();
 
 // ---- データベース ---------------------------------------------------------
 
+// レコードの読み出し元 (インデックス付き形式のファイル)。Database はレコードを全部は持たず、
+// 必要になったときにここから読む。
+class RecordSource
+{
+public:
+    virtual ~RecordSource() = default;
+    virtual bool has_record(int id) const = 0;
+    virtual bool read_record(int id, Record &out, std::string *error = nullptr) const = 0;
+    // ids の順に out へ読む。読む順はファイル上の位置順にしてよい。
+    virtual bool read_records(const std::vector<int> &ids, std::vector<Record> &out,
+                              std::string *error = nullptr) const = 0;
+    // 保存してあるビューの結果。key が一致し、その後レコードが変わっていなければ ids に入れて true。
+    virtual bool cached_view(const std::string &key, std::vector<int> &ids) const
+    {
+        (void)key;
+        (void)ids;
+        return false;
+    }
+};
+
+// CSV を 1 行ずつ読む。read は buf に最大 size バイト読み、読んだバイト数 (終わりなら 0) を返す。
+class CsvReader
+{
+public:
+    explicit CsvReader(std::function<size_t(char *buf, size_t size)> read);
+    // 次の行。完全な空行は読み飛ばす。終わりなら false。
+    bool next(std::vector<std::string> &row);
+    uint64_t bytes_read() const { return consumed_; }
+
+private:
+    int get();
+    int peek();
+    std::function<size_t(char *, size_t)> read_;
+    std::string buf_;
+    size_t pos_ = 0;
+    uint64_t consumed_ = 0;
+    bool eof_ = false;
+    bool started_ = false;
+};
+
 class Database
 {
 public:
     std::string title;
     std::vector<Field> fields;
-    std::vector<Record> records;
     std::vector<View> views;
     std::vector<Clip> clips;
     int current_view = 0;
@@ -180,13 +227,75 @@ public:
     std::vector<int> form_order() const;
 
     // レコード
-    Record &add_record();
-    Record *record_by_id(int id);
+    //
+    // 読み出し元 (RecordSource) がないときは全レコードをメモリに持つ (JSON 形式・新規作成直後)。
+    // あるときは id の並びだけを持ち、レコードは読んだものを一定数だけキャッシュする。
+    // record_by_id() の返すポインタは、その後 record_by_id() で別のレコードを多数
+    // (キャッシュ上限の 1/4 以上) 読むと無効になりうるので、長く持ち続けないこと。
+    // 値の変更は必ず set_raw() で行う (未保存の印が付き、保存までキャッシュに残る)。
+    size_t record_count() const { return order_.size(); }
+    const std::vector<int> &record_ids() const { return order_; } // 並び順
+    const Record &add_record();
     const Record *record_by_id(int id) const;
     int duplicate_record(int id); // 新しいレコード id、失敗時 0
     bool remove_record(int id);
     std::string value(const Record &record, int field_id) const;
-    void set_raw(Record &record, int field_id, const std::string &value);
+    void set_raw(const Record &record, int field_id, const std::string &value);
+    // 全レコード (または ids の順に) を 1 件ずつ fn に渡す。キャッシュは使うが増やさない。
+    // fn が false を返したら中断して false を返す。読み込みに失敗しても false。
+    bool for_each_record(const std::function<bool(const Record &)> &fn) const;
+    bool for_each_record(const std::vector<int> &ids, const std::function<bool(const Record &)> &fn) const;
+    // ids の start の次から (末尾の次は先頭へ) text を含むレコードを探す。見つからなければ -1。
+    int find_record(const std::vector<int> &ids, int start, const std::string &text) const;
+
+    // ---- 保存先との連携 (storage.cpp が使う) ----
+    // 読み出し元を付ける。ids を渡せばレコードの並びをそれに置き換える (開いたとき)。
+    // 渡さなければ今のレコードはすべて保存済みとして扱う (書き出した直後)。
+    void attach_source(std::shared_ptr<const RecordSource> source, const std::vector<int> *ids = nullptr);
+    // 読み出し元を外し、全レコードをメモリに読み込む (JSON 形式にするとき)
+    bool detach_source(std::string *error = nullptr);
+    bool has_source() const { return source_ != nullptr; }
+    const RecordSource *source() const { return source_.get(); }
+    // 未保存の変更 (読み出し元があるときだけ記録する)。dirty は id の昇順。
+    std::vector<int> dirty_record_ids() const;
+    const std::vector<int> &removed_record_ids() const { return removed_; }
+    void mark_saved();
+    // 未保存のレコードが多くなったら呼ぶ (一括変更でメモリを使い切らないよう、保存先が書き出す)
+    std::function<void(Database &)> flush_hook;
+    // 全件を読む処理の進み具合 (done / total)。数千件以上のときだけ、一定間隔で呼ぶ。
+    // false を返すと中断する (cancellable が false の間は戻り値を無視する)。
+    // 中断した処理は false / -1 / 途中までの結果を返し、cancelled() が true になる。
+    std::function<bool(uint64_t done, uint64_t total, bool cancellable)> progress_hook;
+    bool cancelled() const { return cancelled_; }
+    void reset_cancel() { cancelled_ = false; }
+    // この範囲では中断を受け付けない (保存・コンパクション・型変換など、途中でやめると困る処理)
+    class NoCancelScope
+    {
+    public:
+        explicit NoCancelScope(const Database &db) : db_(db), was_(db.cancelled_)
+        {
+            ++db_.no_cancel_depth_;
+            db_.cancelled_ = false;
+        }
+        ~NoCancelScope()
+        {
+            --db_.no_cancel_depth_;
+            db_.cancelled_ = was_;
+        }
+        NoCancelScope(const NoCancelScope &) = delete;
+        NoCancelScope &operator=(const NoCancelScope &) = delete;
+
+    private:
+        const Database &db_;
+        bool was_;
+    };
+    bool has_unsaved_records() const { return dirty_count_ != 0 || !removed_.empty(); }
+    // 読み出し元から読んだレコードの累計 (テスト・計測用)
+    uint64_t records_read() const { return records_read_; }
+    // ビューの結果を保存しておくときの鍵 (フィールド定義・抽出条件・並べ替えが同じなら同じ)
+    std::string view_cache_key(const View &view) const;
+    size_t cache_limit = 512;
+    size_t cached_records() const { return cache_.size(); }
 
     // ビュー
     View &view();
@@ -194,7 +303,10 @@ public:
     View make_default_view(const std::string &name) const;
     void ensure_view();
     // ビューの抽出・並べ替え結果 (レコード id の列)。条件式の誤りは error に入れ全件を返す。
+    // 抽出条件も並べ替えもなければレコードを読まない。あれば全件を順に読む。
     std::vector<int> view_record_ids(const View &view, std::string *error = nullptr) const;
+    // 1 件の追加・変更・削除を view_record_ids() の結果 ids に反映する (全件は読まない)
+    void update_view_ids(const View &view, std::vector<int> &ids, int record_id) const;
     // レコードのいずれかのフィールドに text が含まれるか (検索 / F2 Find)
     bool record_contains(const Record &record, const std::string &text) const;
 
@@ -209,11 +321,44 @@ public:
 
     // CSV
     std::string to_csv(const View *view) const; // view が null なら全フィールド
+    // CSV を 1 行ずつ out に渡す (大きなデータベースでも全体をメモリに作らない)
+    bool write_csv(const View *view, const std::function<bool(const std::string &)> &out) const;
     bool export_csv(const std::string &path, const View *view, std::string *error = nullptr) const;
     // CSV の 1 行目を見出しとして取り込む。見出しに一致しない列はフィールドを作る。
-    // 戻り値は取り込んだ件数、失敗時 -1。
+    // 戻り値は取り込んだ件数、失敗時 -1。取り込み中に中断したら、そこまでの件数を返す
+    // (cancelled() が true)。型の推定中に中断したら、作ったフィールドを消して -1。
     int import_csv_text(const std::string &text, std::string *error = nullptr);
+    // ファイルは 2 回 (型の推定と取り込み) 先頭から読む。全体をメモリに読み込まない。
     int import_csv(const std::string &path, std::string *error = nullptr);
+
+private:
+    int import_csv_from(const std::function<std::unique_ptr<CsvReader>()> &open, uint64_t total_bytes,
+                        std::string *error);
+    // 進み具合を知らせ、続けてよければ true。中断を求められたら cancelled_ を立てて false。
+    bool report_progress(uint64_t done, uint64_t total) const;
+    struct CacheEntry
+    {
+        Record record;
+        uint64_t used = 0;
+        bool dirty = false;
+    };
+    CacheEntry *cached(int id) const;
+    CacheEntry &touch_for_write(const Record &record);
+    void trim_cache() const;
+    void drop_unknown_values(Record &record) const;
+    void maybe_flush();
+    size_t order_index(int id) const;
+
+    std::vector<int> order_;
+    // 要素への参照は rehash しても無効にならない (erase したものだけ無効)
+    mutable std::unordered_map<int, CacheEntry> cache_;
+    mutable uint64_t tick_ = 0;
+    std::shared_ptr<const RecordSource> source_;
+    std::vector<int> removed_;
+    size_t dirty_count_ = 0;
+    mutable uint64_t records_read_ = 0;
+    mutable bool cancelled_ = false;
+    mutable int no_cancel_depth_ = 0;
 };
 
 Database make_sample_database();
@@ -224,5 +369,27 @@ std::string csv_escape(const std::string &value);
 
 bool read_file(const std::string &path, std::string &out, std::string *error = nullptr);
 bool write_file_atomic(const std::string &path, const std::string &data, std::string *error = nullptr);
+
+// 一時ファイルに少しずつ書き、commit() で fsync して置き換える。commit しなければ一時ファイルを消す。
+class AtomicFileWriter
+{
+public:
+    AtomicFileWriter() = default;
+    ~AtomicFileWriter();
+    AtomicFileWriter(const AtomicFileWriter &) = delete;
+    AtomicFileWriter &operator=(const AtomicFileWriter &) = delete;
+    bool open(const std::string &path, std::string *error = nullptr);
+    bool write(const void *data, size_t size);
+    bool write(const std::string &data) { return write(data.data(), data.size()); }
+    bool patch(uint64_t offset, const std::string &data); // 書いた部分を上書きする
+    uint64_t size() const { return size_; }
+    bool commit(std::string *error = nullptr);
+
+private:
+    std::FILE *fp_ = nullptr;
+    std::string path_, tmp_;
+    uint64_t size_ = 0;
+    bool ok_ = false;
+};
 
 } // namespace cpzdb

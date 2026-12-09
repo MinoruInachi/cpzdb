@@ -5,7 +5,6 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <unordered_set>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -20,15 +19,20 @@ constexpr uint32_t kVersion = 1;
 constexpr uint64_t kHeaderSize = 32;
 constexpr uint64_t kChunkHeader = 16;
 constexpr uint32_t kMaxPayload = 64u << 20;
+constexpr uint64_t kReadMergeGap = 4096; // read_records でこれ以下の隙間なら 1 回の pread にまとめる
 
 constexpr uint32_t kTagSchema = 'S';
 constexpr uint32_t kTagRecord = 'R';
 constexpr uint32_t kTagDelete = 'D';
 constexpr uint32_t kTagIndex = 'I';
+constexpr uint32_t kTagView = 'V';
 
-// 自動でインデックスを書き直す / コンパクションする目安
-constexpr int kCheckpointChunks = 64;
+// 自動でインデックスを書き直す / コンパクションする目安。
+// インデックスは書くたびに全体 (1 件 16 バイト) を書くので、インデックスより後に追記された量が
+// インデックスの大きさを超えたら書き直す (開くときに読み直す量と書き直す量が釣り合う)。
+constexpr uint64_t kCheckpointMinBytes = 64 * 1024;
 constexpr uint64_t kCompactMinGarbage = 64 * 1024;
+constexpr size_t kViewCacheMinRecords = 2000; // これより少なければビューの結果を保存しない
 
 uint32_t crc32_update(uint32_t crc, const void *data, size_t size)
 {
@@ -46,16 +50,6 @@ uint32_t crc32_update(uint32_t crc, const void *data, size_t size)
     crc = ~crc;
     for (size_t i = 0; i < size; ++i) crc = table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
     return ~crc;
-}
-
-uint64_t fnv1a64(const std::string &s)
-{
-    uint64_t h = 1469598103934665603ull;
-    for (unsigned char c : s) {
-        h ^= c;
-        h *= 1099511628211ull;
-    }
-    return h;
 }
 
 void put_u32(std::string &out, uint32_t v)
@@ -103,22 +97,6 @@ std::string make_header(uint64_t index_offset, uint64_t generation)
     put_u64(tail, generation);
     put_u32(h, crc32_update(0, tail.data(), tail.size()));
     return h + tail;
-}
-
-std::string make_index(int next_record_id, uint64_t schema_offset, const std::vector<int> &order,
-                       const std::unordered_map<int, std::pair<uint64_t, uint32_t>> &pos)
-{
-    std::string p;
-    put_u32(p, static_cast<uint32_t>(next_record_id));
-    put_u64(p, schema_offset);
-    put_u32(p, static_cast<uint32_t>(order.size()));
-    for (int id : order) {
-        const auto &e = pos.at(id);
-        put_u32(p, static_cast<uint32_t>(id));
-        put_u32(p, e.second);
-        put_u64(p, e.first);
-    }
-    return p;
 }
 
 bool pread_all(int fd, void *buf, size_t size, uint64_t offset)
@@ -200,9 +178,9 @@ bool detect_file_format(const std::string &path, FileFormat &out, std::string *e
     return false;
 }
 
-std::string encode_record(const Record &record)
+void encode_record(const Record &record, std::string &p)
 {
-    std::string p;
+    p.clear();
     uint32_t count = 0;
     for (const auto &kv : record.values)
         if (!kv.second.empty()) ++count;
@@ -213,6 +191,12 @@ std::string encode_record(const Record &record)
         put_u32(p, static_cast<uint32_t>(kv.second.size()));
         p += kv.second;
     }
+}
+
+std::string encode_record(const Record &record)
+{
+    std::string p;
+    encode_record(record, p);
     return p;
 }
 
@@ -236,31 +220,67 @@ bool decode_record(const std::string &payload, Record &out)
 
 // ---- IndexedFile ----------------------------------------------------------
 
+namespace {
+
+struct IndexItem
+{
+    int id;
+    uint32_t length;
+    uint64_t offset;
+};
+
+std::string make_index(int next_record_id, uint64_t schema_offset, const std::vector<IndexItem> &items,
+                       uint64_t view_offset, uint64_t record_version)
+{
+    std::string p;
+    p.reserve(32 + items.size() * 16);
+    put_u32(p, static_cast<uint32_t>(next_record_id));
+    put_u64(p, schema_offset);
+    put_u32(p, static_cast<uint32_t>(items.size()));
+    for (const auto &e : items) {
+        put_u32(p, static_cast<uint32_t>(e.id));
+        put_u32(p, e.length);
+        put_u64(p, e.offset);
+    }
+    put_u64(p, view_offset);
+    put_u64(p, record_version);
+    return p;
+}
+
+} // namespace
+
 IndexedFile::~IndexedFile()
 {
     close();
 }
 
-bool IndexedFile::create(const std::string &path, const std::string &schema, const std::vector<Record> &records,
-                         int next_record_id, std::string *error)
+bool IndexedFile::create(const std::string &path, const Database &db, std::string *error)
 {
-    std::string data(kHeaderSize, '\0');
-    const uint64_t schema_offset = data.size();
-    data += make_chunk(kTagSchema, 0, schema);
-    std::vector<int> order;
-    std::unordered_map<int, std::pair<uint64_t, uint32_t>> pos;
-    for (const auto &r : records) {
-        if (r.id <= 0 || pos.count(r.id)) continue;
-        const std::string payload = encode_record(r);
-        pos[r.id] = {data.size(), static_cast<uint32_t>(payload.size())};
-        order.push_back(r.id);
-        data += make_chunk(kTagRecord, static_cast<uint32_t>(r.id), payload);
+    AtomicFileWriter w;
+    if (!w.open(path, error)) return false;
+    w.write(std::string(kHeaderSize, '\0'));
+    const uint64_t schema_offset = w.size();
+    w.write(make_chunk(kTagSchema, 0, db.to_json(false)));
+    std::vector<IndexItem> items;
+    items.reserve(db.record_count());
+    int next_record_id = db.next_record_id;
+    std::string payload;
+    const bool read_ok = db.for_each_record([&](const Record &r) {
+        if (r.id <= 0) return true;
+        encode_record(r, payload);
+        items.push_back({r.id, static_cast<uint32_t>(payload.size()), w.size()});
         next_record_id = std::max(next_record_id, r.id + 1);
+        return w.write(make_chunk(kTagRecord, static_cast<uint32_t>(r.id), payload));
+    });
+    if (!read_ok) {
+        if (error) *error = db.cancelled() ? "Cancelled" : "Save failed (read error)";
+        return false;
     }
-    const uint64_t index_offset = data.size();
-    data += make_chunk(kTagIndex, 0, make_index(next_record_id, schema_offset, order, pos));
-    data.replace(0, kHeaderSize, make_header(index_offset, 1));
-    return write_file_atomic(path, data, error);
+    const uint64_t index_offset = w.size();
+    // データの版 = 先頭からのレコード/削除チャンクの数 (全走査で数え直しても同じになる)
+    w.write(make_chunk(kTagIndex, 0, make_index(next_record_id, schema_offset, items, 0, items.size())));
+    w.patch(0, make_header(index_offset, 1));
+    return w.commit(error);
 }
 
 void IndexedFile::reset_state()
@@ -269,8 +289,14 @@ void IndexedFile::reset_state()
     schema_offset_ = 0;
     index_.clear();
     order_.clear();
+    record_bytes_ = 0;
     next_record_id_ = 1;
     pending_ = 0;
+    pending_bytes_ = 0;
+    index_end_ = 0;
+    record_version_ = 0;
+    view_offset_ = 0;
+    view_length_ = 0;
     order_dirty_ = false;
 }
 
@@ -322,6 +348,7 @@ bool IndexedFile::open(const std::string &path, std::string *error)
     std::string payload;
     if (index_offset >= kHeaderSize && load_index(index_offset) && read_chunk(index_offset, tag, id, payload)) {
         start = index_offset + kChunkHeader + payload.size();
+        index_end_ = start;
     } else {
         // ヘッダーかインデックスが壊れている: 先頭から全部読み直す
         reset_state();
@@ -341,6 +368,12 @@ bool IndexedFile::open(const std::string &path, std::string *error)
     }
     if (recovered_) pending_ = std::max(pending_, 1);
     return true;
+}
+
+const IndexedFile::Entry *IndexedFile::find(int id) const
+{
+    auto it = std::lower_bound(index_.begin(), index_.end(), id, [](const Entry &e, int v) { return e.id < v; });
+    return it != index_.end() && it->id == id ? &*it : nullptr;
 }
 
 bool IndexedFile::read_chunk(uint64_t offset, uint32_t &tag, uint32_t &id, std::string &payload) const
@@ -367,27 +400,44 @@ bool IndexedFile::load_index(uint64_t offset)
     const int next = static_cast<int>(get_u32(p.data()));
     const uint64_t schema_offset = get_u64(p.data() + 4);
     const uint32_t count = get_u32(p.data() + 12);
-    if ((p.size() - 16) / 16 < count || p.size() != 16 + static_cast<size_t>(count) * 16) return false;
+    if (p.size() != 32 + static_cast<size_t>(count) * 16) return false;
+    const char *trailer = p.data() + 16 + static_cast<size_t>(count) * 16;
+    const uint64_t view_offset = get_u64(trailer);
+    const uint64_t record_version = get_u64(trailer + 8);
+    uint32_t view_length = 0;
+    if (view_offset) {
+        std::string view;
+        if (!read_chunk(view_offset, tag, id, view) || tag != kTagView) return false;
+        view_length = static_cast<uint32_t>(view.size());
+    }
     std::string schema;
     if (!read_chunk(schema_offset, tag, id, schema) || tag != kTagSchema) return false;
-    std::unordered_map<int, Entry> index;
+    std::vector<Entry> index;
     std::vector<int> order;
+    index.reserve(count);
     order.reserve(count);
+    uint64_t bytes = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        const char *e = p.data() + 16 + i * 16;
-        const int rid = static_cast<int>(get_u32(e));
-        const Entry entry{get_u64(e + 8), get_u32(e + 4)};
-        if (rid <= 0 || index.count(rid) || entry.offset < kHeaderSize ||
-            entry.offset + kChunkHeader + entry.length > end_)
+        const char *e = p.data() + 16 + static_cast<size_t>(i) * 16;
+        const Entry entry{static_cast<int>(get_u32(e)), get_u32(e + 4), get_u64(e + 8)};
+        if (entry.id <= 0 || entry.offset < kHeaderSize || entry.offset + kChunkHeader + entry.length > end_)
             return false;
-        index[rid] = entry;
-        order.push_back(rid);
+        index.push_back(entry);
+        order.push_back(entry.id);
+        bytes += kChunkHeader + entry.length;
     }
+    std::sort(index.begin(), index.end(), [](const Entry &a, const Entry &b) { return a.id < b.id; });
+    for (size_t i = 1; i < index.size(); ++i)
+        if (index[i].id == index[i - 1].id) return false;
     schema_ = std::move(schema);
     schema_offset_ = schema_offset;
     index_ = std::move(index);
     order_ = std::move(order);
+    record_bytes_ = bytes;
     next_record_id_ = std::max(next, 1);
+    view_offset_ = view_offset;
+    view_length_ = view_length;
+    record_version_ = record_version;
     return true;
 }
 
@@ -397,32 +447,59 @@ uint64_t IndexedFile::replay(uint64_t offset)
     std::string payload;
     while (offset < end_) {
         if (!read_chunk(offset, tag, id, payload)) break;
-        if (tag != kTagSchema && tag != kTagRecord && tag != kTagDelete && tag != kTagIndex) break;
-        apply(tag, id, offset, payload);
-        if (tag != kTagIndex) ++pending_;
+        if (tag != kTagSchema && tag != kTagRecord && tag != kTagDelete && tag != kTagIndex && tag != kTagView)
+            break;
+        apply(tag, id, offset, static_cast<uint32_t>(payload.size()), tag == kTagSchema ? &payload : nullptr);
+        if (tag != kTagIndex) {
+            ++pending_;
+            pending_bytes_ += kChunkHeader + payload.size();
+        }
         offset += kChunkHeader + payload.size();
     }
     return offset;
 }
 
-void IndexedFile::apply(uint32_t tag, uint32_t id, uint64_t offset, const std::string &payload)
+void IndexedFile::apply(uint32_t tag, uint32_t id, uint64_t offset, uint32_t length, const std::string *schema)
 {
     const int rid = static_cast<int>(id);
     switch (tag) {
     case kTagSchema:
-        schema_ = payload;
+        if (schema) schema_ = *schema;
         schema_offset_ = offset;
         break;
-    case kTagRecord:
+    case kTagRecord: {
         if (rid <= 0) break;
-        if (!index_.count(rid)) order_.push_back(rid);
-        index_[rid] = Entry{offset, static_cast<uint32_t>(payload.size())};
+        auto it = std::lower_bound(index_.begin(), index_.end(), rid,
+                                   [](const Entry &e, int v) { return e.id < v; });
+        if (it != index_.end() && it->id == rid) {
+            record_bytes_ -= kChunkHeader + it->length;
+            it->offset = offset;
+            it->length = length;
+        } else {
+            index_.insert(it, Entry{rid, length, offset}); // 新しい id は最大なので通常は末尾
+            order_.push_back(rid);
+        }
+        record_bytes_ += kChunkHeader + length;
         next_record_id_ = std::max(next_record_id_, rid + 1);
+        ++record_version_;
         break;
-    case kTagDelete:
+    }
+    case kTagDelete: {
         if (rid <= 0) break;
-        if (index_.erase(rid)) order_.erase(std::find(order_.begin(), order_.end(), rid));
+        auto it = std::lower_bound(index_.begin(), index_.end(), rid,
+                                   [](const Entry &e, int v) { return e.id < v; });
+        if (it != index_.end() && it->id == rid) {
+            record_bytes_ -= kChunkHeader + it->length;
+            index_.erase(it);
+            order_.erase(std::find(order_.begin(), order_.end(), rid));
+        }
         next_record_id_ = std::max(next_record_id_, rid + 1);
+        ++record_version_;
+        break;
+    }
+    case kTagView:
+        view_offset_ = offset;
+        view_length_ = length;
         break;
     default:
         break; // インデックスは反映済みの内容の写しなので読み飛ばす
@@ -431,19 +508,74 @@ void IndexedFile::apply(uint32_t tag, uint32_t id, uint64_t offset, const std::s
 
 bool IndexedFile::read_record(int id, Record &out, std::string *error) const
 {
-    auto it = index_.find(id);
-    if (it == index_.end()) {
+    const Entry *e = find(id);
+    if (!e) {
         set_error(error, "No such record");
         return false;
     }
     uint32_t tag = 0, rid = 0;
     std::string payload;
-    if (!read_chunk(it->second.offset, tag, rid, payload) || tag != kTagRecord || static_cast<int>(rid) != id ||
+    if (!read_chunk(e->offset, tag, rid, payload) || tag != kTagRecord || static_cast<int>(rid) != id ||
         !decode_record(payload, out)) {
         set_error(error, "Broken record " + std::to_string(id));
         return false;
     }
     out.id = id;
+    return true;
+}
+
+bool IndexedFile::read_records(const std::vector<int> &ids, std::vector<Record> &out, std::string *error) const
+{
+    out.clear();
+    out.resize(ids.size());
+    struct Want
+    {
+        uint64_t offset;
+        uint32_t length;
+        size_t index;
+    };
+    std::vector<Want> wants;
+    wants.reserve(ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const Entry *e = find(ids[i]);
+        if (!e) {
+            set_error(error, "No such record " + std::to_string(ids[i]));
+            return false;
+        }
+        wants.push_back({e->offset, e->length, i});
+    }
+    std::sort(wants.begin(), wants.end(), [](const Want &a, const Want &b) { return a.offset < b.offset; });
+    // 近いチャンクはまとめて 1 回で読む
+    std::string buf;
+    for (size_t a = 0; a < wants.size();) {
+        size_t b = a + 1;
+        uint64_t end = wants[a].offset + kChunkHeader + wants[a].length;
+        while (b < wants.size() && wants[b].offset <= end + kReadMergeGap && end - wants[a].offset < (1u << 20)) {
+            end = std::max(end, wants[b].offset + kChunkHeader + wants[b].length);
+            ++b;
+        }
+        const uint64_t base = wants[a].offset;
+        buf.resize(static_cast<size_t>(end - base));
+        if (end > end_ || !pread_all(fd_, &buf[0], buf.size(), base)) {
+            set_error(error, "Read error");
+            return false;
+        }
+        for (size_t k = a; k < b; ++k) {
+            const char *head = buf.data() + (wants[k].offset - base);
+            const uint32_t len = get_u32(head + 8);
+            uint32_t crc = crc32_update(0, head, 12);
+            crc = crc32_update(crc, head + kChunkHeader, len);
+            const size_t i = wants[k].index;
+            if (get_u32(head) != kTagRecord || static_cast<int>(get_u32(head + 4)) != ids[i] ||
+                len != wants[k].length || crc != get_u32(head + 12) ||
+                !decode_record(std::string(head + kChunkHeader, len), out[i])) {
+                set_error(error, "Broken record " + std::to_string(ids[i]));
+                return false;
+            }
+            out[i].id = ids[i];
+        }
+        a = b;
+    }
     return true;
 }
 
@@ -473,26 +605,24 @@ bool IndexedFile::put_schema(const std::string &schema, std::string *error)
 {
     uint64_t offset = 0;
     if (!append_chunk(kTagSchema, 0, schema, offset, error)) return false;
-    apply(kTagSchema, 0, offset, schema);
+    apply(kTagSchema, 0, offset, static_cast<uint32_t>(schema.size()), &schema);
     ++pending_;
+    pending_bytes_ = end_ - index_end_;
     return true;
 }
 
 bool IndexedFile::put_record(const Record &record, std::string *error)
 {
-    return put_record_payload(record.id, encode_record(record), error);
-}
-
-bool IndexedFile::put_record_payload(int id, const std::string &payload, std::string *error)
-{
-    if (id <= 0) {
+    if (record.id <= 0) {
         set_error(error, "Bad record id");
         return false;
     }
+    const std::string payload = encode_record(record);
     uint64_t offset = 0;
-    if (!append_chunk(kTagRecord, static_cast<uint32_t>(id), payload, offset, error)) return false;
-    apply(kTagRecord, static_cast<uint32_t>(id), offset, payload);
+    if (!append_chunk(kTagRecord, static_cast<uint32_t>(record.id), payload, offset, error)) return false;
+    apply(kTagRecord, static_cast<uint32_t>(record.id), offset, static_cast<uint32_t>(payload.size()), nullptr);
     ++pending_;
+    pending_bytes_ = end_ - index_end_;
     return true;
 }
 
@@ -501,8 +631,9 @@ bool IndexedFile::remove_record(int id, std::string *error)
     if (!has_record(id)) return true;
     uint64_t offset = 0;
     if (!append_chunk(kTagDelete, static_cast<uint32_t>(id), std::string(), offset, error)) return false;
-    apply(kTagDelete, static_cast<uint32_t>(id), offset, std::string());
+    apply(kTagDelete, static_cast<uint32_t>(id), offset, 0, nullptr);
     ++pending_;
+    pending_bytes_ = end_ - index_end_;
     return true;
 }
 
@@ -510,9 +641,10 @@ bool IndexedFile::set_order(const std::vector<int> &ids)
 {
     if (ids == order_) return true;
     if (ids.size() != order_.size()) return false;
-    std::unordered_set<int> seen;
-    for (int id : ids)
-        if (!index_.count(id) || !seen.insert(id).second) return false;
+    std::vector<int> sorted = ids;
+    std::sort(sorted.begin(), sorted.end());
+    for (size_t i = 0; i < sorted.size(); ++i)
+        if (sorted[i] != index_[i].id) return false;
     order_ = ids;
     order_dirty_ = true;
     return true;
@@ -530,10 +662,15 @@ bool IndexedFile::sync(std::string *error)
 
 bool IndexedFile::checkpoint(std::string *error)
 {
-    std::unordered_map<int, std::pair<uint64_t, uint32_t>> pos;
-    for (const auto &kv : index_) pos[kv.first] = {kv.second.offset, kv.second.length};
+    std::vector<IndexItem> items;
+    items.reserve(order_.size());
+    for (int id : order_) {
+        const Entry *e = find(id);
+        items.push_back({id, e->length, e->offset});
+    }
     uint64_t offset = 0;
-    if (!append_chunk(kTagIndex, 0, make_index(next_record_id_, schema_offset_, order_, pos), offset, error) ||
+    if (!append_chunk(kTagIndex, 0, make_index(next_record_id_, schema_offset_, items, view_offset_, record_version_),
+                      offset, error) ||
         !sync(error))
         return false;
     // ヘッダーの書き換えがインデックスの確定点。途中で切れても CRC で検出して全走査に戻る。
@@ -544,17 +681,62 @@ bool IndexedFile::checkpoint(std::string *error)
     }
     if (!sync(error)) return false;
     ++generation_;
+    index_end_ = end_;
     pending_ = 0;
+    pending_bytes_ = 0;
     order_dirty_ = false;
     recovered_ = false;
     return true;
 }
 
+bool IndexedFile::wants_checkpoint() const
+{
+    return order_dirty_ || (pending_ > 0 && pending_bytes_ >= std::max(index_bytes(), kCheckpointMinBytes));
+}
+
+uint64_t IndexedFile::index_bytes() const
+{
+    return kChunkHeader + 16 + order_.size() * 16;
+}
+
 uint64_t IndexedFile::live_bytes() const
 {
-    uint64_t total = kHeaderSize + kChunkHeader + schema_.size();
-    for (const auto &kv : index_) total += kChunkHeader + kv.second.length;
-    return total;
+    return kHeaderSize + kChunkHeader + schema_.size() + record_bytes_ + (view_offset_ ? kChunkHeader + view_length_ : 0);
+}
+
+bool IndexedFile::put_view(const std::string &key, const std::vector<int> &ids, std::string *error)
+{
+    std::string p;
+    p.reserve(16 + key.size() + ids.size() * 4);
+    put_u64(p, record_version_);
+    put_u32(p, static_cast<uint32_t>(key.size()));
+    p += key;
+    put_u32(p, static_cast<uint32_t>(ids.size()));
+    for (int id : ids) put_u32(p, static_cast<uint32_t>(id));
+    uint64_t offset = 0;
+    if (!append_chunk(kTagView, 0, p, offset, error)) return false;
+    apply(kTagView, 0, offset, static_cast<uint32_t>(p.size()), nullptr);
+    ++pending_;
+    pending_bytes_ = end_ - index_end_;
+    return true;
+}
+
+bool IndexedFile::cached_view(const std::string &key, std::vector<int> &ids) const
+{
+    if (!view_offset_) return false;
+    uint32_t tag = 0, id = 0;
+    std::string p;
+    if (!read_chunk(view_offset_, tag, id, p) || tag != kTagView || p.size() < 16) return false;
+    // 保存したときからレコードが 1 件でも書かれていたら使わない
+    if (get_u64(p.data()) != record_version_) return false;
+    const uint32_t key_len = get_u32(p.data() + 8);
+    if (p.size() < 16 + static_cast<size_t>(key_len) || p.compare(12, key_len, key) != 0) return false;
+    const size_t at = 12 + key_len;
+    const uint32_t count = get_u32(p.data() + at);
+    if (p.size() != at + 4 + static_cast<size_t>(count) * 4 || count > order_.size()) return false;
+    ids.resize(count);
+    for (uint32_t i = 0; i < count; ++i) ids[i] = static_cast<int>(get_u32(p.data() + at + 4 + i * 4));
+    return true;
 }
 
 // ---- DbStorage ------------------------------------------------------------
@@ -566,26 +748,36 @@ DbStorage::~DbStorage()
 
 void DbStorage::close()
 {
-    if (file_ && file_->pending_chunks() > 0) file_->checkpoint();
+    // 閉じるときは、小さいファイルなら必ず、大きいファイルでも追記分がある程度あればインデックスを書く
+    if (file_ && file_->pending_chunks() > 0 &&
+        (file_->index_bytes() <= 1024 * 1024 || file_->pending_bytes() * 4 >= file_->index_bytes()))
+        file_->checkpoint();
+    // ファイルは Database も読み出し元として持っているので、閉じるのは最後の参照が消えたとき
     file_.reset();
+    alive_.reset();
     path_.clear();
     schema_.clear();
-    record_hash_.clear();
 }
 
-void DbStorage::detach(const std::string &next_path)
+void DbStorage::attach(Database &db, const std::string &path, FileFormat format, std::shared_ptr<IndexedFile> file)
 {
-    // 別のファイルに移るときは、未反映のチャンクを索引に入れておく (開くのが速くなる)。
-    // 同じパスを書き直したときは古いファイルはもう置き換わっているので何もしない。
-    if (file_ && file_->path() == next_path) file_.reset();
-    close();
-}
-
-void DbStorage::remember(const Database &db)
-{
+    // 別のファイルに移るときは、未反映のチャンクをインデックスに入れておく (次に開くのが速くなる)
+    if (file_ && file_ != file && file_->path() != path) {
+        if (file_->wants_checkpoint()) file_->checkpoint();
+    }
+    path_ = path;
+    format_ = format;
+    file_ = std::move(file);
     schema_ = db.to_json(false);
-    record_hash_.clear();
-    for (const auto &r : db.records) record_hash_[r.id] = fnv1a64(encode_record(r));
+    alive_ = std::make_shared<int>(0);
+    if (file_) {
+        std::weak_ptr<int> alive = alive_;
+        db.flush_hook = [this, alive](Database &d) {
+            if (alive.lock()) save(d);
+        };
+    } else {
+        db.flush_hook = nullptr;
+    }
 }
 
 bool DbStorage::open(const std::string &path, Database &db, std::string *error)
@@ -593,63 +785,46 @@ bool DbStorage::open(const std::string &path, Database &db, std::string *error)
     FileFormat format;
     if (!detect_file_format(path, format, error)) return false;
     Database loaded;
-    std::unique_ptr<IndexedFile> file;
+    std::shared_ptr<IndexedFile> file;
     if (format == FileFormat::Json) {
         if (!loaded.load(path, error)) return false;
     } else {
-        file = std::make_unique<IndexedFile>();
+        file = std::make_shared<IndexedFile>();
         if (!file->open(path, error)) return false;
         if (!loaded.from_json(file->schema(), error)) return false;
         int max_id = 0;
-        for (int id : file->record_ids()) {
-            Record r;
-            if (!file->read_record(id, r, error)) return false;
-            // 削除済みのフィールドの値は読み捨てる (次の保存で書き直される)
-            for (auto it = r.values.begin(); it != r.values.end();)
-                it = (loaded.field_by_id(it->first) && !it->second.empty()) ? std::next(it) : r.values.erase(it);
-            max_id = std::max(max_id, id);
-            loaded.records.push_back(std::move(r));
-        }
+        for (int id : file->record_ids()) max_id = std::max(max_id, id);
         loaded.next_record_id = std::max({loaded.next_record_id, file->next_record_id(), max_id + 1});
+        // レコードは読まない。必要になったときに読む。
+        loaded.attach_source(file, &file->record_ids());
+        if (file->recovered()) file->checkpoint(); // 復元した内容でインデックスを作り直す
     }
-    detach(path);
-    path_ = path;
-    format_ = format;
-    file_ = std::move(file);
     db = std::move(loaded);
-    remember(db);
-    if (file_ && file_->recovered()) file_->checkpoint(); // 復元した内容でインデックスを作り直す
+    attach(db, path, format, std::move(file));
     return true;
 }
 
-bool DbStorage::create(const std::string &path, const Database &db, FileFormat format, std::string *error)
+bool DbStorage::create(const std::string &path, Database &db, FileFormat format, std::string *error)
 {
+    std::shared_ptr<IndexedFile> file;
     if (format == FileFormat::Json) {
-        if (!db.save(path, error)) return false;
-    } else if (!IndexedFile::create(path, db.to_json(false), db.records, db.next_record_id, error)) {
-        return false;
-    }
-    std::unique_ptr<IndexedFile> file;
-    if (format == FileFormat::Indexed) {
-        file = std::make_unique<IndexedFile>();
+        // JSON は全体を一度に書くので、レコードをすべてメモリに読み込む (読み込みは中断できる)
+        if (!db.detach_source(error) || !db.save(path, error)) return false;
+    } else {
+        if (!IndexedFile::create(path, db, error)) return false;
+        file = std::make_shared<IndexedFile>();
         if (!file->open(path, error)) {
             // ファイルは置き換わったので、古いファイルへは書かせない
-            if (path == path_) {
-                file_.reset();
-                close();
-            }
+            if (path == path_) close();
             return false;
         }
+        db.attach_source(file); // 書いたレコードは保存済み。キャッシュは上限まで減らす。
     }
-    detach(path);
-    path_ = path;
-    format_ = format;
-    file_ = std::move(file);
-    remember(db);
+    attach(db, path, format, std::move(file));
     return true;
 }
 
-bool DbStorage::convert(const Database &db, FileFormat format, const std::string &new_path, std::string *error)
+bool DbStorage::convert(Database &db, FileFormat format, const std::string &new_path, std::string *error)
 {
     if (!is_open()) {
         set_error(error, "No file");
@@ -661,44 +836,42 @@ bool DbStorage::convert(const Database &db, FileFormat format, const std::string
     return true;
 }
 
-bool DbStorage::write_changed_record(const Record &record)
-{
-    const std::string payload = encode_record(record);
-    const uint64_t hash = fnv1a64(payload);
-    auto it = record_hash_.find(record.id);
-    if (it != record_hash_.end() && it->second == hash) return true;
-    if (!file_->put_record_payload(record.id, payload, &write_error_)) return false;
-    record_hash_[record.id] = hash;
-    ++stats_.records_written;
-    return true;
-}
-
-bool DbStorage::finish_indexed_save(const Database &db, std::string *error)
-{
-    if (!file_->sync(error)) return false;
-    const uint64_t live = file_->live_bytes(), size = file_->file_size();
-    const uint64_t garbage = size > live ? size - live : 0;
-    if (garbage >= kCompactMinGarbage && garbage > live) {
-        if (!create(path_, db, FileFormat::Indexed, error)) return false;
-        stats_.compacted = true;
-        return true;
-    }
-    if (file_->order_dirty() || file_->pending_chunks() >= kCheckpointChunks) return file_->checkpoint(error);
-    return true;
-}
-
-bool DbStorage::save(const Database &db, std::string *error)
+bool DbStorage::save(Database &db, std::string *error)
 {
     stats_ = SaveStats();
     if (!is_open()) {
         set_error(error, "No file");
         return false;
     }
+    const Database::NoCancelScope no_cancel(db); // 保存 (コンパクションを含む) は途中でやめない
     if (format_ == FileFormat::Json) {
         if (!db.save(path_, error)) return false;
         stats_.schema_written = true;
-        stats_.records_written = static_cast<int>(db.records.size());
+        stats_.records_written = static_cast<int>(db.record_count());
         return true;
+    }
+    return save_indexed(db, error);
+}
+
+bool DbStorage::save_view(Database &db, const View &view, const std::vector<int> &ids, std::string *error)
+{
+    if (db.source() != file_.get()) return false;
+    // 小さいデータベースはすぐ計算できるので保存しない。抽出も並べ替えもないビューは並び順そのもの。
+    if (!file_ || db.has_unsaved_records() || db.record_count() < kViewCacheMinRecords) return false;
+    if (trim(view.filter).empty() && view.sort.empty()) return false;
+    const std::string key = db.view_cache_key(view);
+    std::vector<int> stored;
+    if (file_->cached_view(key, stored) && stored == ids) return true;
+    if (!file_->put_view(key, ids, error) || !file_->sync(error)) return false;
+    return true;
+}
+
+bool DbStorage::save_indexed(Database &db, std::string *error)
+{
+    // 別のファイルにつながった Database を書き込むと、そのファイルを壊してしまう
+    if (db.source() != file_.get()) {
+        set_error(error, "Database is not attached to this file");
+        return false;
     }
     const std::string schema = db.to_json(false);
     if (schema != schema_) {
@@ -706,43 +879,31 @@ bool DbStorage::save(const Database &db, std::string *error)
         schema_ = schema;
         stats_.schema_written = true;
     }
-    std::unordered_set<int> ids;
-    std::vector<int> order;
-    for (const auto &r : db.records) {
-        if (r.id <= 0 || !ids.insert(r.id).second) continue;
-        order.push_back(r.id);
-        if (!write_changed_record(r)) {
-            set_error(error, write_error_);
-            return false;
-        }
+    // id の昇順に書く (新しいレコードは id 順に末尾へ並ぶので、並び順も Database と一致する)
+    for (int id : db.dirty_record_ids()) {
+        const Record *r = db.record_by_id(id);
+        if (!r) continue;
+        if (!file_->put_record(*r, error)) return false;
+        ++stats_.records_written;
     }
-    std::vector<int> removed;
-    for (const auto &kv : record_hash_)
-        if (!ids.count(kv.first)) removed.push_back(kv.first);
-    for (int id : removed) {
+    for (int id : db.removed_record_ids()) {
         if (!file_->remove_record(id, error)) return false;
-        record_hash_.erase(id);
         ++stats_.records_removed;
     }
-    file_->set_order(order);
-    return finish_indexed_save(db, error);
-}
+    db.mark_saved();
+    if (!file_->sync(error)) return false;
 
-bool DbStorage::save_record(const Database &db, int record_id, std::string *error)
-{
-    if (format_ == FileFormat::Json || !file_) return save(db, error);
-    stats_ = SaveStats();
-    if (const Record *r = db.record_by_id(record_id)) {
-        if (!write_changed_record(*r)) {
-            set_error(error, write_error_);
-            return false;
-        }
-    } else if (record_hash_.count(record_id)) {
-        if (!file_->remove_record(record_id, error)) return false;
-        record_hash_.erase(record_id);
-        ++stats_.records_removed;
+    const uint64_t live = file_->live_bytes(), size = file_->file_size();
+    const uint64_t garbage = size > live ? size - live : 0;
+    // 並びが食い違ったとき (通常は起きない) も書き直して合わせる
+    const bool order_ok = file_->set_order(db.record_ids());
+    if (!order_ok || (garbage >= kCompactMinGarbage && garbage > live)) {
+        if (!create(path_, db, FileFormat::Indexed, error)) return false;
+        stats_.compacted = true;
+        return true;
     }
-    return finish_indexed_save(db, error);
+    if (file_->wants_checkpoint()) return file_->checkpoint(error);
+    return true;
 }
 
 } // namespace cpzdb

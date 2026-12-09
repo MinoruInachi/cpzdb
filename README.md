@@ -31,6 +31,7 @@ On first launch the app creates an English sample database, "Books" (8 public-do
 As is customary on the CardputerZero, `F` `X` `Z` `C` act as ↑ ↓ ← →
 (they type normal letters while you are entering text). Press `H` at any time for help.
 `Fn+J` (or Ctrl+Alt+S) saves a screenshot to `~/Pictures/Screenshots/`, as in the launcher.
+While a "Working... N%" box is shown, Esc cancels the operation (see [File formats](#file-formats)).
 
 **List**
 
@@ -145,11 +146,23 @@ There are two formats, told apart by the file extension. When a file is opened, 
 
 - **Indexed, `.cdx`** (default for new databases): an append-only log of record chunks plus an index from record id to file position.
   - Editing, adding or deleting a record appends only that record, and one record can be read without reading the rest.
+  - Opening a file reads only the index. Records are read when they are shown, and only the few hundred most recently used stay in memory, so a database can be larger than the device's memory.
+    - Memory use is about 30–60 bytes per record (the index and the current view's order).
+    - Filters, sorting and search read every record from start to end. On a Raspberry Pi 500, 200,000 records take about 0.5 seconds to sort or filter and about 1.7 seconds to search; the device is slower.
+    - Editing one record re-places only that record in the current view.
+    - For large databases (2,000 records or more), the sorted or filtered order of the current view is saved in the file when you quit or switch files. If no record has changed since, the next open uses it without reading the records (200,000 records: 0.5 s → 0.03 s).
+    - When something takes longer than 0.3 seconds, a "Working... N%" box shows the progress. Esc cancels it:
+      - filter / sort: the view shows all records unsorted, with a message
+      - search, CSV export, smart clip "all", format conversion: nothing is written and nothing changes
+      - CSV import: records imported so far are kept (cancelling while guessing field types imports nothing)
+      - saving (including compaction) and changing a field's type cannot be cancelled, because stopping halfway would leave the data inconsistent
+    - CSV import reads the file a row at a time (once to guess the field types, once to import) and writes records out as it goes, so the CSV can be larger than memory.
   - Old chunks pile up, so when they outweigh the live data the file is rewritten (compacted).
   - If power is lost while saving, the half-written tail is discarded when the file is next opened. If the index is damaged, it is rebuilt by reading the log from the start.
   - The layout is described at the top of `main/model/storage.hpp`.
 - **JSON, `.cdb`** (earlier versions): the whole database as one UTF-8 JSON document, rewritten on every change.
   - Existing JSON files are read and saved as JSON, so older versions of the app can still open them.
+  - The whole file is loaded into memory (about 700 bytes per record), so convert large databases to the indexed format.
 
 **Menu → Convert to indexed format / Convert to JSON format** switches the open database between the two formats. The extension changes with it (`Books.cdb` ↔ `Books.cdx`) and the original file is removed. JSON files are marked "(JSON)" in the file list. Older versions of the app cannot open indexed files, so convert back to JSON before going back to one.
 

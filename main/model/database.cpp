@@ -15,7 +15,9 @@
 #include <ctime>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace cpzdb {
@@ -599,6 +601,76 @@ int compare_values(const Field &field, const std::string &a, const std::string &
     return 0;
 }
 
+namespace {
+
+void append_utf8_cp(std::string &out, uint32_t cp)
+{
+    if (cp < 0x80) {
+        out += static_cast<char>(cp);
+    } else if (cp < 0x800) {
+        out += static_cast<char>(0xC0 | (cp >> 6));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        out += static_cast<char>(0xE0 | (cp >> 12));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+        out += static_cast<char>(0xF0 | (cp >> 18));
+        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+}
+
+} // namespace
+
+void append_sort_key(std::string &out, const Field &field, const std::string &raw, bool descending)
+{
+    // 先頭 1 バイトで種類を分ける: 空 (0) < 数値・選択肢の位置 (1) < 文字列 (2)。
+    // compare_values では数値として読めない値が混ざると文字列で比べるが、ここでは数値を先にする。
+    std::string k;
+    if (raw.empty()) {
+        k = std::string(1, '\0');
+    } else {
+        bool done = false;
+        if (field.type == FieldType::Number) {
+            double x = 0;
+            if (parse_number(raw, x)) {
+                if (x == 0) x = 0; // -0 と 0 を同じにする
+                uint64_t bits = 0;
+                std::memcpy(&bits, &x, sizeof(bits));
+                bits = (bits >> 63) ? ~bits : bits | (1ull << 63);
+                k = '\x01';
+                for (int i = 7; i >= 0; --i) k += static_cast<char>((bits >> (8 * i)) & 0xFF);
+                done = true;
+            }
+        } else if (field.type == FieldType::Radio) {
+            for (size_t i = 0; i < field.options.size(); ++i)
+                if (field.options[i] == raw) {
+                    k = '\x01';
+                    for (int b = 3; b >= 0; --b) k += static_cast<char>((i >> (8 * b)) & 0xFF);
+                    done = true;
+                    break;
+                }
+        }
+        if (!done) {
+            // UTF-8 のバイト順はコードポイント順と同じ
+            k = '\x02';
+            for (uint32_t cp : to_codepoints(raw)) append_utf8_cp(k, fold(cp));
+        }
+    }
+    // 0x00 を 0x00 0xFF に置き換え、0x00 0x00 で終える (短い方が先になり、後ろのキーと混ざらない)
+    std::string escaped;
+    for (char c : k) {
+        escaped += c;
+        if (c == '\0') escaped += '\xFF';
+    }
+    escaped += std::string(2, '\0');
+    if (descending)
+        for (char &c : escaped) c = static_cast<char>(~static_cast<unsigned char>(c));
+    out += escaped;
+}
+
 // ---- Database -------------------------------------------------------------
 
 Field *Database::field_by_id(int id)
@@ -739,7 +811,8 @@ void Database::remove_field(int id)
 {
     fields.erase(std::remove_if(fields.begin(), fields.end(), [&](const Field &f) { return f.id == id; }),
                  fields.end());
-    for (auto &r : records) r.values.erase(id);
+    // 読み出し元にある値は読むときに捨てる (drop_unknown_values)
+    for (auto &kv : cache_) kv.second.record.values.erase(id);
     for (auto &v : views) {
         v.columns.erase(std::remove_if(v.columns.begin(), v.columns.end(),
                                        [&](const Column &c) { return c.field_id == id; }),
@@ -759,26 +832,84 @@ bool Database::move_field(int id, int delta)
     return true;
 }
 
-Record &Database::add_record()
+namespace {
+constexpr size_t kFlushDirty = 1000; // 未保存のレコードがこれだけ溜まったら書き出してもらう
+constexpr size_t kReadBlock = 512;   // for_each_record で一度に読む件数
+constexpr size_t kProgressMin = 4096; // これ以上の件数を読むときだけ進み具合を知らせる
+} // namespace
+
+Database::CacheEntry *Database::cached(int id) const
+{
+    auto it = cache_.find(id);
+    if (it == cache_.end()) return nullptr;
+    it->second.used = ++tick_;
+    return &it->second;
+}
+
+void Database::trim_cache() const
+{
+    const size_t limit = std::max<size_t>(cache_limit, 8);
+    if (!source_ || cache_.size() < limit) return;
+    // 使ってから長いものから、上限の 3/4 まで減らす。未保存のものは残す。
+    std::vector<std::pair<uint64_t, int>> clean;
+    for (const auto &kv : cache_)
+        if (!kv.second.dirty) clean.push_back({kv.second.used, kv.first});
+    const size_t keep = limit * 3 / 4;
+    if (cache_.size() <= keep) return;
+    const size_t drop = std::min(clean.size(), cache_.size() - keep);
+    std::nth_element(clean.begin(), clean.begin() + static_cast<std::ptrdiff_t>(drop), clean.end());
+    for (size_t i = 0; i < drop; ++i) cache_.erase(clean[i].second);
+}
+
+void Database::drop_unknown_values(Record &record) const
+{
+    for (auto it = record.values.begin(); it != record.values.end();)
+        it = (field_by_id(it->first) && !it->second.empty()) ? std::next(it) : record.values.erase(it);
+}
+
+void Database::maybe_flush()
+{
+    if (source_ && flush_hook && dirty_count_ >= kFlushDirty) flush_hook(*this);
+}
+
+size_t Database::order_index(int id) const
+{
+    return static_cast<size_t>(std::find(order_.begin(), order_.end(), id) - order_.begin());
+}
+
+const Record &Database::add_record()
 {
     Record r;
     r.id = next_record_id++;
-    records.push_back(r);
-    return records.back();
-}
-
-Record *Database::record_by_id(int id)
-{
-    for (auto &r : records)
-        if (r.id == id) return &r;
-    return nullptr;
+    Record copy = r;
+    order_.push_back(r.id);
+    trim_cache();
+    CacheEntry &e = cache_[r.id];
+    e.record = std::move(r);
+    e.used = ++tick_;
+    if (source_) {
+        e.dirty = true;
+        ++dirty_count_;
+    }
+    maybe_flush(); // 書き出してもキャッシュには残る (いちばん最近使ったので追い出されない)
+    return cache_.at(copy.id).record;
 }
 
 const Record *Database::record_by_id(int id) const
 {
-    for (const auto &r : records)
-        if (r.id == id) return &r;
-    return nullptr;
+    if (CacheEntry *e = cached(id)) return &e->record;
+    if (!source_ || !source_->has_record(id)) return nullptr;
+    if (std::find(removed_.begin(), removed_.end(), id) != removed_.end()) return nullptr;
+    Record r;
+    if (!source_->read_record(id, r)) return nullptr;
+    ++records_read_;
+    r.id = id;
+    drop_unknown_values(r);
+    trim_cache();
+    CacheEntry &e = cache_[id];
+    e.record = std::move(r);
+    e.used = ++tick_;
+    return &e.record;
 }
 
 int Database::duplicate_record(int id)
@@ -786,17 +917,183 @@ int Database::duplicate_record(int id)
     const Record *src = record_by_id(id);
     if (!src) return 0;
     Record copy = *src;
-    copy.id = next_record_id++;
-    records.push_back(copy);
-    return copy.id;
+    const int new_id = next_record_id++;
+    copy.id = new_id;
+    order_.push_back(new_id);
+    trim_cache();
+    CacheEntry &e = cache_[new_id];
+    e.record = std::move(copy);
+    e.used = ++tick_;
+    if (source_) {
+        e.dirty = true;
+        ++dirty_count_;
+    }
+    maybe_flush();
+    return new_id;
 }
 
 bool Database::remove_record(int id)
 {
-    const size_t before = records.size();
-    records.erase(std::remove_if(records.begin(), records.end(), [&](const Record &r) { return r.id == id; }),
-                  records.end());
-    return records.size() != before;
+    auto it = std::find(order_.begin(), order_.end(), id);
+    if (it == order_.end()) return false;
+    order_.erase(it);
+    auto c = cache_.find(id);
+    if (c != cache_.end()) {
+        if (c->second.dirty) --dirty_count_;
+        cache_.erase(c);
+    }
+    if (source_ && source_->has_record(id)) removed_.push_back(id);
+    return true;
+}
+
+Database::CacheEntry &Database::touch_for_write(const Record &record)
+{
+    CacheEntry *e = cached(record.id);
+    if (!e) {
+        // for_each_record で渡されたものなど、キャッシュにないレコード
+        Record copy = record;
+        trim_cache();
+        CacheEntry &n = cache_[copy.id];
+        n.record = std::move(copy);
+        n.used = ++tick_;
+        e = &n;
+    }
+    if (source_ && !e->dirty) {
+        e->dirty = true;
+        ++dirty_count_;
+    }
+    return *e;
+}
+
+bool Database::for_each_record(const std::function<bool(const Record &)> &fn) const
+{
+    const std::vector<int> ids = order_; // fn の中で並びが変わっても困らないよう写しを使う
+    return for_each_record(ids, fn);
+}
+
+bool Database::for_each_record(const std::vector<int> &ids, const std::function<bool(const Record &)> &fn) const
+{
+    std::vector<int> missing;
+    std::vector<char> from_source;
+    std::vector<Record> loaded;
+    if (cancelled_ && no_cancel_depth_ == 0) return false; // 中断済みの操作の続き
+    for (size_t start = 0; start < ids.size(); start += kReadBlock) {
+        const size_t end = std::min(ids.size(), start + kReadBlock);
+        missing.clear();
+        from_source.assign(end - start, 0);
+        for (size_t i = start; i < end; ++i)
+            if (!cache_.count(ids[i]) && source_) {
+                missing.push_back(ids[i]);
+                from_source[i - start] = 1;
+            }
+        loaded.clear();
+        if (!missing.empty() && !source_->read_records(missing, loaded)) return false;
+        records_read_ += missing.size();
+        size_t k = 0;
+        for (size_t i = start; i < end; ++i) {
+            // fn の中の変更 (set_raw) はキャッシュに入るので、あればそちらを使う
+            auto it = cache_.find(ids[i]);
+            if (from_source[i - start]) {
+                Record &r = loaded[k++];
+                if (it != cache_.end()) {
+                    if (!fn(it->second.record)) return false;
+                    continue;
+                }
+                r.id = ids[i];
+                drop_unknown_values(r);
+                if (!fn(r)) return false;
+            } else if (it != cache_.end()) {
+                if (!fn(it->second.record)) return false;
+            } else if (source_) {
+                // fn の中でキャッシュから追い出された (保存済みなので読み直せばよい)
+                if (const Record *r = record_by_id(ids[i])) {
+                    const Record copy = *r;
+                    if (!fn(copy)) return false;
+                }
+            }
+        }
+        if (ids.size() >= kProgressMin && !report_progress(end, ids.size())) return false;
+    }
+    return true;
+}
+
+bool Database::report_progress(uint64_t done, uint64_t total) const
+{
+    const bool cancellable = no_cancel_depth_ == 0;
+    if (cancellable && cancelled_) return false;
+    if (!progress_hook) return true;
+    if (!progress_hook(done, total, cancellable) && cancellable) {
+        cancelled_ = true;
+        return false;
+    }
+    return true;
+}
+
+int Database::find_record(const std::vector<int> &ids, int start, const std::string &text) const
+{
+    const int n = static_cast<int>(ids.size());
+    if (n == 0) return -1;
+    if (start < 0 || start >= n) start = n - 1;
+    std::vector<int> rotated;
+    rotated.reserve(ids.size());
+    for (int k = 1; k <= n; ++k) rotated.push_back(ids[static_cast<size_t>((start + k) % n)]);
+    int found = -1;
+    size_t k = 0; // rotated 上の位置 (存在しない id は読み飛ばされるので id で合わせる)
+    for_each_record(rotated, [&](const Record &r) {
+        while (k < rotated.size() && rotated[k] != r.id) ++k;
+        if (k >= rotated.size() || !record_contains(r, text)) return true;
+        found = (start + 1 + static_cast<int>(k)) % n;
+        return false;
+    });
+    return found;
+}
+
+void Database::attach_source(std::shared_ptr<const RecordSource> source, const std::vector<int> *ids)
+{
+    source_ = std::move(source);
+    if (ids) {
+        order_ = *ids;
+        cache_.clear();
+    }
+    for (auto &kv : cache_) kv.second.dirty = false;
+    dirty_count_ = 0;
+    removed_.clear();
+    trim_cache();
+}
+
+bool Database::detach_source(std::string *error)
+{
+    if (!source_) return true;
+    std::unordered_map<int, CacheEntry> all;
+    if (!for_each_record([&](const Record &r) {
+            all[r.id].record = r;
+            return true;
+        })) {
+        if (error) *error = cancelled() ? "Cancelled" : "Read error";
+        return false;
+    }
+    cache_ = std::move(all);
+    source_.reset();
+    dirty_count_ = 0;
+    removed_.clear();
+    return true;
+}
+
+std::vector<int> Database::dirty_record_ids() const
+{
+    std::vector<int> ids;
+    for (const auto &kv : cache_)
+        if (kv.second.dirty) ids.push_back(kv.first);
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
+
+void Database::mark_saved()
+{
+    for (auto &kv : cache_) kv.second.dirty = false;
+    dirty_count_ = 0;
+    removed_.clear();
+    trim_cache();
 }
 
 std::string Database::value(const Record &record, int field_id) const
@@ -805,10 +1102,13 @@ std::string Database::value(const Record &record, int field_id) const
     return it == record.values.end() ? std::string() : it->second;
 }
 
-void Database::set_raw(Record &record, int field_id, const std::string &value)
+void Database::set_raw(const Record &record, int field_id, const std::string &value)
 {
-    if (value.empty()) record.values.erase(field_id);
-    else record.values[field_id] = value;
+    const std::string v = value; // record の中を指していても大丈夫なよう写す
+    CacheEntry &e = touch_for_write(record);
+    if (v.empty()) e.record.values.erase(field_id);
+    else e.record.values[field_id] = v;
+    maybe_flush();
 }
 
 View &Database::view()
@@ -850,29 +1150,115 @@ std::vector<int> Database::view_record_ids(const View &v, std::string *error) co
 {
     Filter filter;
     std::string err;
-    if (!filter.compile(*this, v.filter, &err)) {
-        if (error) *error = err;
-    } else if (error) {
-        error->clear();
+    const bool ok = filter.compile(*this, v.filter, &err);
+    if (error) *error = ok ? std::string() : err;
+    const bool filtering = ok && !filter.empty();
+    std::vector<const Field *> keys;
+    std::vector<bool> desc;
+    for (const auto &k : v.sort)
+        if (const Field *f = field_by_id(k.field_id)) {
+            keys.push_back(f);
+            desc.push_back(k.descending);
+        }
+    if (!filtering && keys.empty()) return order_;
+
+    // 前に保存したときから変わっていなければ、保存しておいた結果を使う (全件を読まない)
+    if (source_ && !has_unsaved_records()) {
+        std::vector<int> ids;
+        if (source_->cached_view(view_cache_key(v), ids)) return ids;
     }
-    std::vector<const Record *> list;
-    for (const auto &r : records)
-        if (filter.matches(*this, r)) list.push_back(&r);
-    if (!v.sort.empty()) {
-        std::stable_sort(list.begin(), list.end(), [&](const Record *a, const Record *b) {
-            for (const auto &key : v.sort) {
-                const Field *f = field_by_id(key.field_id);
-                if (!f) continue;
-                int c = compare_values(*f, value(*a, f->id), value(*b, f->id));
-                if (c != 0) return key.descending ? c > 0 : c < 0;
-            }
-            return false;
+
+    // レコードは 1 件ずつ読んで捨て、残すのは id と並べ替えキーだけにする
+    struct Item
+    {
+        int id;
+        uint32_t off;
+        uint32_t len;
+    };
+    std::vector<Item> items;
+    std::string arena;
+    const bool read_ok = for_each_record([&](const Record &r) {
+        if (filtering && !filter.matches(*this, r)) return true;
+        Item item{r.id, static_cast<uint32_t>(arena.size()), 0};
+        for (size_t i = 0; i < keys.size(); ++i) append_sort_key(arena, *keys[i], value(r, keys[i]->id), desc[i]);
+        item.len = static_cast<uint32_t>(arena.size() - item.off);
+        items.push_back(item);
+        return true;
+    });
+    if (!read_ok) {
+        // 中断したら、抽出も並べ替えもしない並びを返す
+        if (error) *error = cancelled() ? "Cancelled" : "Read error";
+        return order_;
+    }
+    if (!keys.empty()) {
+        std::stable_sort(items.begin(), items.end(), [&](const Item &a, const Item &b) {
+            return std::string_view(arena.data() + a.off, a.len) < std::string_view(arena.data() + b.off, b.len);
         });
     }
     std::vector<int> ids;
-    ids.reserve(list.size());
-    for (const Record *r : list) ids.push_back(r->id);
+    ids.reserve(items.size());
+    for (const Item &item : items) ids.push_back(item.id);
     return ids;
+}
+
+std::string Database::view_cache_key(const View &v) const
+{
+    // 結果に関わるもの: フィールド定義 (名前は抽出条件で使う) と抽出条件・並べ替え
+    Json root = Json::object();
+    Json jfields = Json::array();
+    for (const auto &f : fields) {
+        Json jf = Json::array();
+        jf.push(f.id);
+        jf.push(f.name);
+        jf.push(field_type_key(f.type));
+        jf.push(f.decimals);
+        Json opts = Json::array();
+        for (const auto &o : f.options) opts.push(o);
+        jf.push(opts);
+        jfields.push(jf);
+    }
+    root.set("fields", jfields);
+    root.set("filter", v.filter);
+    Json sort = Json::array();
+    for (const auto &k : v.sort) {
+        sort.push(k.field_id);
+        sort.push(k.descending);
+    }
+    root.set("sort", sort);
+    return root.dump(0);
+}
+
+void Database::update_view_ids(const View &v, std::vector<int> &ids, int record_id) const
+{
+    auto old = std::find(ids.begin(), ids.end(), record_id);
+    if (old != ids.end()) ids.erase(old);
+    const Record *r = record_by_id(record_id);
+    if (!r) return;
+    Filter filter;
+    if (filter.compile(*this, v.filter) && !filter.matches(*this, *r)) return;
+    std::vector<const Field *> keys;
+    std::vector<bool> desc;
+    for (const auto &k : v.sort)
+        if (const Field *f = field_by_id(k.field_id)) {
+            keys.push_back(f);
+            desc.push_back(k.descending);
+        }
+    auto key_of = [&](int id) {
+        std::string key;
+        const Record *rec = record_by_id(id);
+        for (size_t i = 0; i < keys.size(); ++i)
+            append_sort_key(key, *keys[i], rec ? value(*rec, keys[i]->id) : std::string(), desc[i]);
+        return key;
+    };
+    // view_record_ids と同じく (キー, 元の並び) の順。r は以降の読み込みで無効になりうるので使わない。
+    const std::string key = key_of(record_id);
+    const size_t pos = order_index(record_id);
+    auto at = std::lower_bound(ids.begin(), ids.end(), record_id, [&](int id, int) {
+        const std::string k = keys.empty() ? std::string() : key_of(id);
+        if (k != key) return k < key;
+        return order_index(id) < pos;
+    });
+    ids.insert(at, record_id);
 }
 
 bool Database::record_contains(const Record &record, const std::string &text) const
@@ -925,6 +1311,7 @@ std::string Database::render_clip(const Clip &clip, const Record &record) const
 
 std::string Database::to_json(bool with_records) const
 {
+    const NoCancelScope no_cancel(*this); // 途中までの JSON を作らない
     Json root = Json::object();
     root.set("format", "cpzdb");
     root.set("version", 1);
@@ -1020,7 +1407,7 @@ std::string Database::to_json(bool with_records) const
     if (!with_records) return root.dump(1);
 
     Json jrecords = Json::array();
-    for (const auto &r : records) {
+    for_each_record([&](const Record &r) {
         Json jr = Json::object();
         jr.set("id", r.id);
         Json values = Json::object();
@@ -1030,7 +1417,8 @@ std::string Database::to_json(bool with_records) const
         }
         jr.set("v", values);
         jrecords.push(jr);
-    }
+        return true;
+    });
     root.set("records", jrecords);
     return root.dump(1);
 }
@@ -1114,8 +1502,10 @@ bool Database::from_json(const std::string &text, std::string *error)
             const int fid = std::atoi(m.first.c_str());
             if (db.field_by_id(fid) && !m.second.as_string().empty()) r.values[fid] = m.second.as_string();
         }
+        if (db.cache_.count(r.id)) continue;
         max_record = std::max(max_record, r.id);
-        db.records.push_back(r);
+        db.order_.push_back(r.id);
+        db.cache_[r.id].record = std::move(r);
     }
     db.next_field_id = std::max(root.get("next_field_id").as_int(1), max_field + 1);
     db.next_record_id = std::max(root.get("next_record_id").as_int(1), max_record + 1);
@@ -1156,6 +1546,56 @@ bool write_file_atomic(const std::string &path, const std::string &data, std::st
     return true;
 }
 
+AtomicFileWriter::~AtomicFileWriter()
+{
+    if (fp_) {
+        std::fclose(fp_);
+        std::remove(tmp_.c_str());
+    }
+}
+
+bool AtomicFileWriter::open(const std::string &path, std::string *error)
+{
+    path_ = path;
+    tmp_ = path + ".tmp";
+    fp_ = std::fopen(tmp_.c_str(), "wb");
+    size_ = 0;
+    ok_ = fp_ != nullptr;
+    if (!fp_ && error) *error = std::string("Cannot write: ") + std::strerror(errno);
+    return ok_;
+}
+
+bool AtomicFileWriter::write(const void *data, size_t size)
+{
+    if (!ok_) return false;
+    ok_ = std::fwrite(data, 1, size, fp_) == size;
+    size_ += size;
+    return ok_;
+}
+
+bool AtomicFileWriter::patch(uint64_t offset, const std::string &data)
+{
+    if (!ok_) return false;
+    ok_ = std::fflush(fp_) == 0 && fseeko(fp_, static_cast<off_t>(offset), SEEK_SET) == 0 &&
+          std::fwrite(data.data(), 1, data.size(), fp_) == data.size() &&
+          fseeko(fp_, static_cast<off_t>(size_), SEEK_SET) == 0;
+    return ok_;
+}
+
+bool AtomicFileWriter::commit(std::string *error)
+{
+    if (!fp_) return false;
+    bool ok = ok_ && std::fflush(fp_) == 0 && fsync(fileno(fp_)) == 0;
+    std::fclose(fp_);
+    fp_ = nullptr;
+    if (!ok || std::rename(tmp_.c_str(), path_.c_str()) != 0) {
+        if (error) *error = std::string("Save failed: ") + std::strerror(errno);
+        std::remove(tmp_.c_str());
+        return false;
+    }
+    return true;
+}
+
 bool Database::save(const std::string &path, std::string *error) const
 {
     return write_file_atomic(path, to_json(), error);
@@ -1182,56 +1622,111 @@ std::string csv_escape(const std::string &value)
     return out;
 }
 
-std::vector<std::vector<std::string>> parse_csv(const std::string &input)
+CsvReader::CsvReader(std::function<size_t(char *buf, size_t size)> read) : read_(std::move(read)) {}
+
+int CsvReader::peek()
 {
-    std::string text = input;
-    if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3); // BOM
-    std::vector<std::vector<std::string>> rows;
-    std::vector<std::string> row;
-    std::string cell;
-    bool quoted = false, any = false;
-    for (size_t i = 0; i < text.size(); ++i) {
-        const char c = text[i];
-        any = true;
-        if (quoted) {
-            if (c == '"') {
-                if (i + 1 < text.size() && text[i + 1] == '"') {
-                    cell += '"';
-                    ++i;
-                } else {
-                    quoted = false;
-                }
-            } else {
-                cell += c;
-            }
-        } else if (c == '"') {
-            quoted = true;
-        } else if (c == ',') {
-            row.push_back(cell);
-            cell.clear();
-        } else if (c == '\r' || c == '\n') {
-            if (c == '\r' && i + 1 < text.size() && text[i + 1] == '\n') ++i;
-            row.push_back(cell);
-            cell.clear();
-            rows.push_back(row);
-            row.clear();
-            any = false;
-        } else {
-            cell += c;
+    if (pos_ >= buf_.size()) {
+        if (eof_) return -1;
+        buf_.resize(64 * 1024);
+        const size_t n = read_(&buf_[0], buf_.size());
+        buf_.resize(n);
+        pos_ = 0;
+        if (n == 0) {
+            eof_ = true;
+            return -1;
         }
     }
-    if (any) {
-        row.push_back(cell);
-        rows.push_back(row);
+    return static_cast<unsigned char>(buf_[pos_]);
+}
+
+int CsvReader::get()
+{
+    const int c = peek();
+    if (c >= 0) {
+        ++pos_;
+        ++consumed_;
     }
-    // 完全な空行は捨てる
-    rows.erase(std::remove_if(rows.begin(), rows.end(),
-                              [](const std::vector<std::string> &r) { return r.size() == 1 && r[0].empty(); }),
-               rows.end());
+    return c;
+}
+
+bool CsvReader::next(std::vector<std::string> &row)
+{
+    if (!started_) {
+        started_ = true;
+        // BOM を読み飛ばす
+        if (peek() == 0xEF) {
+            get();
+            if (peek() == 0xBB) {
+                get();
+                if (peek() == 0xBF) get();
+            }
+        }
+    }
+    for (;;) {
+        row.clear();
+        if (peek() < 0) return false;
+        std::string cell;
+        bool quoted = false;
+        for (;;) {
+            const int c = get();
+            if (c < 0) {
+                row.push_back(cell);
+                break;
+            }
+            if (quoted) {
+                if (c == '"') {
+                    if (peek() == '"') {
+                        cell += '"';
+                        get();
+                    } else {
+                        quoted = false;
+                    }
+                } else {
+                    cell += static_cast<char>(c);
+                }
+            } else if (c == '"') {
+                quoted = true;
+            } else if (c == ',') {
+                row.push_back(cell);
+                cell.clear();
+            } else if (c == '\r' || c == '\n') {
+                if (c == '\r' && peek() == '\n') get();
+                row.push_back(cell);
+                break;
+            } else {
+                cell += static_cast<char>(c);
+            }
+        }
+        if (!(row.size() == 1 && row[0].empty())) return true; // 完全な空行は捨てる
+    }
+}
+
+namespace {
+
+std::unique_ptr<CsvReader> csv_from_string(const std::string &text)
+{
+    auto pos = std::make_shared<size_t>(0);
+    return std::make_unique<CsvReader>([&text, pos](char *buf, size_t size) {
+        const size_t n = std::min(size, text.size() - *pos);
+        std::memcpy(buf, text.data() + *pos, n);
+        *pos += n;
+        return n;
+    });
+}
+
+} // namespace
+
+std::vector<std::vector<std::string>> parse_csv(const std::string &input)
+{
+    std::vector<std::vector<std::string>> rows;
+    auto reader = csv_from_string(input);
+    std::vector<std::string> row;
+    while (reader->next(row)) rows.push_back(row);
     return rows;
 }
 
-std::string Database::to_csv(const View *v) const
+bool Database::write_csv(const View *v, const std::function<bool(const std::string &)> &out) const
 {
     std::vector<const Field *> cols;
     if (v) {
@@ -1240,34 +1735,54 @@ std::string Database::to_csv(const View *v) const
     } else {
         for (const auto &f : fields) cols.push_back(&f);
     }
-    std::string out = "\xEF\xBB\xBF"; // Excel で文字化けしないよう BOM を付ける
-    for (size_t i = 0; i < cols.size(); ++i) out += (i ? "," : "") + csv_escape(cols[i]->name);
-    out += "\r\n";
-    std::vector<int> ids;
-    if (v) ids = view_record_ids(*v);
-    else
-        for (const auto &r : records) ids.push_back(r.id);
-    for (int id : ids) {
-        const Record *r = record_by_id(id);
-        for (size_t i = 0; i < cols.size(); ++i) out += (i ? "," : "") + csv_escape(value(*r, cols[i]->id));
-        out += "\r\n";
-    }
-    return out;
+    std::string line = "\xEF\xBB\xBF"; // Excel で文字化けしないよう BOM を付ける
+    for (size_t i = 0; i < cols.size(); ++i) line += (i ? "," : "") + csv_escape(cols[i]->name);
+    line += "\r\n";
+    if (!out(line)) return false;
+    const std::vector<int> ids = v ? view_record_ids(*v) : order_;
+    return for_each_record(ids, [&](const Record &r) {
+        line.clear();
+        for (size_t i = 0; i < cols.size(); ++i) line += (i ? "," : "") + csv_escape(value(r, cols[i]->id));
+        line += "\r\n";
+        return out(line);
+    });
+}
+
+std::string Database::to_csv(const View *v) const
+{
+    std::string text;
+    write_csv(v, [&](const std::string &line) {
+        text += line;
+        return true;
+    });
+    return text;
 }
 
 bool Database::export_csv(const std::string &path, const View *v, std::string *error) const
 {
-    return write_file_atomic(path, to_csv(v), error);
+    AtomicFileWriter w;
+    if (!w.open(path, error)) return false;
+    if (!write_csv(v, [&](const std::string &line) { return w.write(line); })) {
+        if (error) *error = cancelled() ? "Cancelled" : "Export failed";
+        return false;
+    }
+    return w.commit(error);
 }
 
 int Database::import_csv_text(const std::string &text, std::string *error)
 {
-    auto rows = parse_csv(text);
-    if (rows.empty()) {
+    return import_csv_from([&text] { return csv_from_string(text); }, text.size(), error);
+}
+
+int Database::import_csv_from(const std::function<std::unique_ptr<CsvReader>()> &open, uint64_t total_bytes,
+                              std::string *error)
+{
+    std::vector<std::string> header, row;
+    std::unique_ptr<CsvReader> reader = open();
+    if (!reader || !reader->next(header)) {
         if (error) *error = "CSV is empty";
         return -1;
     }
-    const auto &header = rows[0];
     std::vector<int> map(header.size(), 0);
     std::vector<bool> created(header.size(), false);
     for (size_t c = 0; c < header.size(); ++c) {
@@ -1280,44 +1795,73 @@ int Database::import_csv_text(const std::string &text, std::string *error)
             created[c] = true;
         }
     }
-    // 新しく作ったフィールドは中身から型を推定する (日付 → 数値 → テキスト)
-    for (size_t c = 0; c < header.size(); ++c) {
-        if (!created[c]) continue;
-        bool any = false, all_date = true, all_number = true;
-        for (size_t r = 1; r < rows.size(); ++r) {
-            if (c >= rows[r].size()) continue;
-            const std::string v = trim(rows[r][c]);
-            if (v.empty()) continue;
-            any = true;
-            Field probe;
-            std::string out;
-            probe.type = FieldType::Date;
-            const bool looks_date = v.size() >= 8 && v.find_first_of("-/") != std::string::npos;
-            if (!looks_date || !normalize_value(probe, v, out)) all_date = false;
-            double d;
-            if (!parse_number(v, d)) all_number = false;
-        }
-        Field *f = field_by_id(map[c]);
-        if (any && all_date) f->type = FieldType::Date, f->width = 10;
-        else if (any && all_number) f->type = FieldType::Number, f->width = 8;
-        else if (f->type == FieldType::Text) {
-            // 改行を含む列はノートにする
-            for (size_t r = 1; r < rows.size(); ++r)
-                if (c < rows[r].size() && rows[r][c].find('\n') != std::string::npos) {
-                    f->type = FieldType::Note;
-                    f->width = 16;
-                    break;
+    // 1 回目: 新しく作ったフィールドの型を中身から推定する (日付 → 数値 → ノート → テキスト)
+    struct Guess
+    {
+        bool any = false, all_date = true, all_number = true, newline = false;
+    };
+    std::vector<Guess> guess(header.size());
+    const bool need_guess = std::find(created.begin(), created.end(), true) != created.end();
+    // 進み具合: 推定で 1 回、取り込みで 1 回読むので、合わせて total_bytes * 2
+    const uint64_t total = total_bytes * (need_guess ? 2 : 1);
+    uint64_t rows_seen = 0;
+    auto report = [&](uint64_t done) {
+        if (total < 256 * 1024 || ++rows_seen % 1000 != 0) return true;
+        return report_progress(done, total);
+    };
+    if (need_guess) {
+        while (reader->next(row)) {
+            if (!report(reader->bytes_read())) {
+                // 型の推定中なら何も取り込んでいないので、作ったフィールドも消す
+                for (size_t c = 0; c < header.size(); ++c)
+                    if (created[c]) remove_field(map[c]);
+                if (error) *error = "Cancelled";
+                return -1;
+            }
+            for (size_t c = 0; c < header.size() && c < row.size(); ++c) {
+                if (!created[c]) continue;
+                Guess &g = guess[c];
+                if (row[c].find('\n') != std::string::npos) g.newline = true;
+                const std::string v = trim(row[c]);
+                if (v.empty()) continue;
+                g.any = true;
+                if (g.all_date) {
+                    Field probe;
+                    probe.type = FieldType::Date;
+                    std::string out;
+                    const bool looks_date = v.size() >= 8 && v.find_first_of("-/") != std::string::npos;
+                    if (!looks_date || !normalize_value(probe, v, out)) g.all_date = false;
                 }
+                double d;
+                if (g.all_number && !parse_number(v, d)) g.all_number = false;
+            }
+        }
+        for (size_t c = 0; c < header.size(); ++c) {
+            if (!created[c]) continue;
+            Field *f = field_by_id(map[c]);
+            const Guess &g = guess[c];
+            if (g.any && g.all_date) f->type = FieldType::Date, f->width = 10;
+            else if (g.any && g.all_number) f->type = FieldType::Number, f->width = 8;
+            else if (g.newline) f->type = FieldType::Note, f->width = 16; // 改行を含む列はノートにする
+        }
+        reader = open();
+        if (!reader || !reader->next(header)) {
+            if (error) *error = "Cannot read CSV";
+            return -1;
         }
     }
+    // 2 回目: 取り込む。溜まった未保存のレコードは途中で書き出される (flush_hook)。
+    const uint64_t base = need_guess ? total_bytes : 0;
     int count = 0;
-    for (size_t r = 1; r < rows.size(); ++r) {
-        Record &rec = add_record();
-        for (size_t c = 0; c < header.size() && c < rows[r].size(); ++c) {
+    while (reader->next(row)) {
+        if (!report(base + reader->bytes_read())) break; // そこまでの分は残す
+        const Record &rec = add_record();
+        const int id = rec.id;
+        for (size_t c = 0; c < header.size() && c < row.size(); ++c) {
             const Field *f = field_by_id(map[c]);
             std::string out;
-            if (!normalize_value(*f, rows[r][c], out)) out = trim(rows[r][c]); // 変換できなければ原文のまま
-            set_raw(rec, f->id, out);
+            if (!normalize_value(*f, row[c], out)) out = trim(row[c]); // 変換できなければ原文のまま
+            if (!out.empty()) set_raw(*record_by_id(id), f->id, out);
         }
         ++count;
     }
@@ -1336,9 +1880,25 @@ int Database::import_csv_text(const std::string &text, std::string *error)
 
 int Database::import_csv(const std::string &path, std::string *error)
 {
-    std::string text;
-    if (!read_file(path, text, error)) return -1;
-    return import_csv_text(text, error);
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0) {
+        if (error) *error = "Cannot open: " + path;
+        return -1;
+    }
+    std::shared_ptr<std::FILE> fp;
+    auto open = [&]() -> std::unique_ptr<CsvReader> {
+        fp.reset(std::fopen(path.c_str(), "rb"), [](std::FILE *f) {
+            if (f) std::fclose(f);
+        });
+        if (!fp) return nullptr;
+        std::FILE *raw = fp.get();
+        return std::make_unique<CsvReader>([raw](char *buf, size_t size) { return std::fread(buf, 1, size, raw); });
+    };
+    if (!open()) {
+        if (error) *error = "Cannot open: " + path;
+        return -1;
+    }
+    return import_csv_from(open, static_cast<uint64_t>(st.st_size), error);
 }
 
 // ---- 初期データ -----------------------------------------------------------
@@ -1389,7 +1949,7 @@ Database make_sample_database()
         {"The Great Gatsby", "F. Scott Fitzgerald", "Novel", "1925-04-10", "400", "1", "★★★★", "Jazz Age dreams and a green light."},
     };
     for (const Row &row : rows) {
-        Record &r = db.add_record();
+        const Record &r = db.add_record();
         db.set_raw(r, title, row.t);
         db.set_raw(r, author, row.a);
         db.set_raw(r, category, row.c);

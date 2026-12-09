@@ -174,9 +174,9 @@ static void test_filters()
     const int city_id = city.id, memo_id = memo.id;
     const char *rows[][2] = {{"東京都", "本社"}, {"大阪府", "支店"}, {"東京都", "倉庫"}, {"ＡＢＣ市", "支店"}};
     for (auto &r : rows) {
-        Record &rec = jp.add_record();
-        rec.values[city_id] = r[0];
-        rec.values[memo_id] = r[1];
+        const Record &rec = jp.add_record();
+        jp.set_raw(rec, city_id, r[0]);
+        jp.set_raw(rec, memo_id, r[1]);
     }
     CHECK_EQ(count_filter(jp, "[都市] = 東京都"), size_t(2));
     CHECK_EQ(count_filter(jp, "[都市] = 東京*"), size_t(2));
@@ -221,18 +221,18 @@ static void test_sort_and_views()
 static void test_records_and_fields()
 {
     Database db = make_sample_database();
-    const int id = db.records[0].id;
+    const int id = db.record_ids()[0];
     const int copy = db.duplicate_record(id);
     CHECK(copy > 0 && copy != id);
-    CHECK_EQ(db.records.size(), size_t(9));
+    CHECK_EQ(db.record_count(), size_t(9));
     CHECK(db.remove_record(copy));
-    CHECK_EQ(db.records.size(), size_t(8));
+    CHECK_EQ(db.record_count(), size_t(8));
     const int author = db.field_by_name("Author")->id;
     db.remove_field(author);
     CHECK(db.field_by_name("Author") == nullptr);
     for (const auto &v : db.views)
         for (const auto &c : v.columns) CHECK(c.field_id != author);
-    CHECK(db.records[0].values.count(author) == 0);
+    CHECK((*db.record_by_id(db.record_ids()[0])).values.count(author) == 0);
     const int first = db.fields[0].id;
     CHECK(db.move_field(first, 1));
     CHECK_EQ(db.fields[1].id, first);
@@ -242,10 +242,10 @@ static void test_records_and_fields()
 static void test_clip()
 {
     Database db = make_sample_database();
-    std::string text = db.render_clip(db.clips[0], db.records[0]);
+    std::string text = db.render_clip(db.clips[0], (*db.record_by_id(db.record_ids()[0])));
     CHECK_EQ(text, std::string("Jack London. The Call of the Wild (1903-08-01)\nGenre: Novel  Price: 780"));
     Clip c{"x", "[[Title] [Unknown] [Title]"};
-    CHECK_EQ(db.render_clip(c, db.records[1]), std::string("[Title] [Unknown] White Fang"));
+    CHECK_EQ(db.render_clip(c, (*db.record_by_id(db.record_ids()[1]))), std::string("[Title] [Unknown] White Fang"));
 }
 
 static void test_save_load()
@@ -262,10 +262,10 @@ static void test_save_load()
     CHECK(back.load(tmpl, &err));
     CHECK_EQ(back.to_json(), db.to_json());
     CHECK_EQ(back.current_view, 2);
-    CHECK_EQ(back.records.size(), size_t(8));
+    CHECK_EQ(back.record_count(), size_t(8));
     CHECK_EQ(back.field_by_name("Rating")->options.size(), size_t(5));
-    Record &r = back.add_record();
-    CHECK(r.id > db.records.back().id);
+    const Record &r = back.add_record();
+    CHECK(r.id > db.record_ids().back());
     std::remove(tmpl);
     Database bad;
     CHECK(!bad.from_json("{\"format\":\"other\"}", &err));
@@ -300,14 +300,14 @@ static void test_csv()
     CHECK_EQ(copy.field_by_name("Price")->type, FieldType::Number);
     CHECK_EQ(copy.field_by_name("Notes")->type, FieldType::Note);
     CHECK_EQ(copy.field_by_name("Author")->type, FieldType::Text);
-    CHECK_EQ(copy.value(copy.records[0], copy.field_by_name("Notes")->id),
-             db.value(db.records[0], db.field_by_name("Notes")->id));
+    CHECK_EQ(copy.value((*copy.record_by_id(copy.record_ids()[0])), copy.field_by_name("Notes")->id),
+             db.value((*db.record_by_id(db.record_ids()[0])), db.field_by_name("Notes")->id));
     CHECK(!copy.views.empty());
     // 既存 DB への追加取り込みは名前でフィールドを対応づける
     const size_t fields_before = db.fields.size();
     CHECK_EQ(db.import_csv_text("Title,Author,New field\nThe Jungle Book,Rudyard Kipling,abc\n", &err), 1);
     CHECK_EQ(db.fields.size(), fields_before + 1);
-    CHECK_EQ(db.value(db.records.back(), db.field_by_name("Author")->id), std::string("Rudyard Kipling"));
+    CHECK_EQ(db.value((*db.record_by_id(db.record_ids().back())), db.field_by_name("Author")->id), std::string("Rudyard Kipling"));
     // ビュー指定の CSV は抽出・並べ替え結果
     const std::string unread = db.to_csv(&db.views[1]);
     CHECK_EQ(parse_csv(unread).size(), size_t(1 + 4));
@@ -404,10 +404,13 @@ static void test_storage()
     std::string err;
     const std::string path = temp_path();
     Database db = make_sample_database();
+    const std::string original = db.to_json();
 
     // 作成して別のインスタンスで読み戻す
     DbStorage st;
     CHECK(st.create(path, db, FileFormat::Indexed, &err));
+    CHECK(db.has_source());
+    CHECK_EQ(db.to_json(), original);
     FileFormat fmt = FileFormat::Json;
     CHECK(detect_file_format(path, fmt, &err));
     CHECK(fmt == FileFormat::Indexed);
@@ -416,15 +419,20 @@ static void test_storage()
         Database back;
         CHECK(other.open(path, back, &err));
         CHECK(other.format() == FileFormat::Indexed);
+        CHECK_EQ(back.cached_records(), size_t(0)); // 開いただけではレコードを読まない
+        CHECK_EQ(back.record_count(), db.record_count());
         CHECK_EQ(back.to_json(), db.to_json());
+        CHECK_EQ(back.cached_records(), size_t(0)); // 全件を順に読んでもキャッシュは増えない
     }
 
     // 1 件だけ変えると 1 件だけ書く
-    const int id3 = db.records[2].id;
+    const int id3 = db.record_ids()[2];
     db.set_raw(*db.record_by_id(id3), db.fields[0].id, "Changed title");
+    CHECK_EQ(db.dirty_record_ids().size(), size_t(1));
     CHECK(st.save(db, &err));
     CHECK_EQ(st.last_save().records_written, 1);
     CHECK(!st.last_save().schema_written);
+    CHECK(db.dirty_record_ids().empty());
     CHECK(st.save(db, &err)); // 変更なしなら何も書かない
     CHECK_EQ(st.last_save().records_written, 0);
 
@@ -433,20 +441,26 @@ static void test_storage()
         IndexedFile f;
         CHECK(f.open(path, &err));
         CHECK(!f.recovered());
-        CHECK_EQ(f.record_count(), db.records.size());
+        CHECK_EQ(f.record_count(), db.record_count());
         CHECK(f.pending_chunks() > 0);
         Record r;
         CHECK(f.read_record(id3, r, &err));
         CHECK_EQ(r.values[db.fields[0].id], std::string("Changed title"));
         CHECK(!f.read_record(9999, r));
+        std::vector<Record> many;
+        CHECK(f.read_records({id3, db.record_ids()[0]}, many, &err));
+        CHECK_EQ(many.size(), size_t(2));
+        CHECK_EQ(many[0].id, id3);
+        CHECK_EQ(many[1].id, db.record_ids()[0]);
+        CHECK(!f.read_records({9999}, many));
     }
 
     // 追加・削除・スキーマ変更
-    Record &added = db.add_record();
-    db.set_raw(added, db.fields[0].id, "New book");
-    const int added_id = added.id;
-    const int removed_id = db.records[0].id;
-    db.remove_record(removed_id);
+    const int added_id = db.add_record().id;
+    db.set_raw(*db.record_by_id(added_id), db.fields[0].id, "New book");
+    const int removed_id = db.record_ids()[0];
+    CHECK(db.remove_record(removed_id));
+    CHECK(!db.record_by_id(removed_id)); // まだファイルにはあるが見えない
     CHECK(st.save(db, &err));
     CHECK_EQ(st.last_save().records_written, 1);
     CHECK_EQ(st.last_save().records_removed, 1);
@@ -460,37 +474,21 @@ static void test_storage()
         CHECK(other.open(path, back, &err));
         CHECK_EQ(back.to_json(), db.to_json());
         CHECK(!back.record_by_id(removed_id));
+        CHECK_EQ(back.record_ids().back(), added_id);
         CHECK(back.add_record().id > added_id);
-    }
-
-    // save_record: 指定の 1 件だけ
-    db.set_raw(*db.record_by_id(added_id), db.fields[1].id, "Someone");
-    db.title = "Not saved yet";
-    CHECK(st.save_record(db, added_id, &err));
-    CHECK_EQ(st.last_save().records_written, 1);
-    CHECK(!st.last_save().schema_written);
-    db.title = "Renamed";
-
-    // 並び順の変更はインデックスに残る
-    std::swap(db.records[0], db.records[1]);
-    CHECK(st.save(db, &err));
-    CHECK_EQ(st.last_save().records_written, 0);
-    {
-        IndexedFile f;
-        CHECK(f.open(path, &err));
-        CHECK_EQ(f.record_ids()[0], db.records[0].id);
-        CHECK_EQ(f.pending_chunks(), 0);
     }
 
     // フィールドを消すと、読み込み時に値も消える
     const int author = db.field_by_name("Author")->id;
     db.remove_field(author);
     CHECK(st.save(db, &err));
+    CHECK_EQ(st.last_save().records_written, 0);
     {
         DbStorage other;
         Database back;
         CHECK(other.open(path, back, &err));
         CHECK_EQ(back.to_json(), db.to_json());
+        CHECK(back.record_by_id(back.record_ids()[0])->values.count(author) == 0);
     }
 
     // 書きかけの末尾は捨てて開ける
@@ -499,11 +497,12 @@ static void test_storage()
         std::ofstream out(path, std::ios::binary | std::ios::app);
         out.write("R\0\0\0\x05\0\0\0\xff\0\0\0gar", 15); // 長さ 255 と書いたのに途中で切れたチャンク
     }
+    const std::string expected = db.to_json();
     {
         DbStorage other;
         Database back;
         CHECK(other.open(path, back, &err));
-        CHECK_EQ(back.to_json(), db.to_json());
+        CHECK_EQ(back.to_json(), expected);
         CHECK(other.indexed() && other.indexed()->pending_chunks() == 0); // 開いたときに索引を作り直した
     }
 
@@ -517,13 +516,14 @@ static void test_storage()
         IndexedFile f;
         CHECK(f.open(path, &err));
         CHECK(f.recovered());
-        CHECK_EQ(f.record_count(), db.records.size());
+        CHECK_EQ(f.record_count(), db.record_count());
     }
     CHECK(st.open(path, db, &err));
     CHECK_EQ(db.title, std::string("Renamed"));
+    CHECK_EQ(db.to_json(), expected);
 
     // 古いチャンクが溜まるとコンパクションする
-    const int big = db.records[0].id;
+    const int big = db.record_ids()[0];
     bool compacted = false;
     for (int i = 0; i < 200 && !compacted; ++i) {
         db.set_raw(*db.record_by_id(big), db.fields[0].id, std::string(1000, static_cast<char>('a' + i % 26)));
@@ -540,6 +540,134 @@ static void test_storage()
     }
     st.close();
     std::remove(path.c_str());
+}
+
+// メモリに収まりきらない規模を想定: キャッシュの上限を小さくして、件数が多くても
+// 読み込み済みのレコードが増えないこと、一括変更の途中で書き出されることを確かめる
+static void test_storage_large()
+{
+    std::string err;
+    const std::string path = temp_path();
+    Database db = make_empty_database("Large");
+    const int name = db.fields[0].id;
+    const int n = 3000;
+    for (int i = 0; i < n; ++i) db.set_raw(db.add_record(), name, "item " + std::to_string(n - i));
+    DbStorage st;
+    CHECK(st.create(path, db, FileFormat::Indexed, &err));
+
+    Database big;
+    CHECK(st.open(path, big, &err));
+    big.cache_limit = 64;
+    CHECK_EQ(big.record_count(), size_t(n));
+    CHECK_EQ(big.cached_records(), size_t(0));
+
+    // 並べ替えと抽出は全件を順に読むが、キャッシュは増えない
+    View v = big.view();
+    v.sort = {{name, false}};
+    std::vector<int> ids = big.view_record_ids(v);
+    CHECK_EQ(ids.size(), size_t(n));
+    CHECK_EQ(big.value(*big.record_by_id(ids[0]), name), std::string("item 1"));
+    CHECK_EQ(big.value(*big.record_by_id(ids[1]), name), std::string("item 10"));
+    v.filter = "[Name] = \"item 2*\"";
+    CHECK_EQ(big.view_record_ids(v).size(), size_t(1 + 10 + 100 + 1000));
+    v.filter.clear();
+    CHECK(big.cached_records() <= 64);
+
+    // 1 件ずつ読むと古いものから追い出される
+    for (int id : big.record_ids()) CHECK(big.record_by_id(id) != nullptr);
+    CHECK(big.cached_records() <= 64);
+
+    // 1 件の変更を並びに反映する (全件は読まない)
+    const int id0 = ids[0];
+    big.set_raw(*big.record_by_id(id0), name, "zzz");
+    big.update_view_ids(v, ids, id0);
+    CHECK_EQ(ids.back(), id0);
+    CHECK_EQ(ids.size(), size_t(n));
+    CHECK(ids == big.view_record_ids(v));
+    const int added = big.add_record().id;
+    big.set_raw(*big.record_by_id(added), name, "item 0");
+    big.update_view_ids(v, ids, added);
+    CHECK_EQ(ids.front(), added);
+    CHECK(ids == big.view_record_ids(v));
+    big.remove_record(added);
+    big.update_view_ids(v, ids, added);
+    CHECK(ids == big.view_record_ids(v));
+    CHECK(st.save(big, &err));
+
+    // 一括変更: 全件を書き換えても未保存のものは途中で書き出され、溜まり続けない
+    size_t max_dirty = 0;
+    big.for_each_record([&](const Record &r) {
+        big.set_raw(r, name, big.value(r, name) + "!");
+        max_dirty = std::max(max_dirty, big.dirty_record_ids().size());
+        return true;
+    });
+    CHECK(max_dirty <= 1000);
+    CHECK(st.save(big, &err));
+    CHECK(big.cached_records() <= 64);
+    {
+        DbStorage other;
+        Database back;
+        CHECK(other.open(path, back, &err));
+        CHECK_EQ(back.to_json(), big.to_json());
+        CHECK_EQ(back.value(*back.record_by_id(back.record_ids()[5]), name), std::string("item 2995!"));
+    }
+
+    // 検索
+    std::vector<int> all = big.record_ids();
+    const int at = big.find_record(all, 0, "item 2990!");
+    CHECK(at == 10);
+    CHECK_EQ(big.find_record(all, at, "item 2990!"), at); // 一周して自分に戻る
+    CHECK_EQ(big.find_record(all, 0, "no such"), -1);
+
+    // CSV の書き出しも 1 件ずつ
+    const std::string csv = path + ".csv";
+    CHECK(big.export_csv(csv, nullptr, &err));
+    CHECK(file_size_of(csv) > n * 8);
+    std::remove(csv.c_str());
+
+    // JSON にすると全件をメモリに読む
+    const std::string jpath = path + ".cdb";
+    CHECK(st.convert(big, FileFormat::Json, jpath, &err));
+    CHECK(!big.has_source());
+    CHECK_EQ(big.cached_records(), size_t(n));
+    st.close();
+    std::remove(jpath.c_str());
+}
+
+static void test_sort_key()
+{
+    // append_sort_key の順は compare_values の順と一致する
+    Field text, number, radio;
+    text.type = FieldType::Text;
+    number.type = FieldType::Number;
+    radio.type = FieldType::Radio;
+    radio.options = {"Low", "Mid", "High"};
+    const std::vector<std::pair<const Field *, std::vector<std::string>>> cases = {
+        {&text, {"", "a", "B", "b", "ab", "Ａ", "abc", "日本", "日本語", "x\001", "x"}},
+        {&number, {"", "-10", "-1.5", "0", "2", "10", "100.25", "1e3"}},
+        {&radio, {"", "Low", "Mid", "High"}},
+    };
+    for (const auto &c : cases)
+        for (const auto &a : c.second)
+            for (const auto &b : c.second) {
+                std::string ka, kb;
+                append_sort_key(ka, *c.first, a);
+                append_sort_key(kb, *c.first, b);
+                const int expect = compare_values(*c.first, a, b);
+                const int got = ka < kb ? -1 : (kb < ka ? 1 : 0);
+                CHECK_EQ(got, expect < 0 ? -1 : (expect > 0 ? 1 : 0));
+                std::string da, db2;
+                append_sort_key(da, *c.first, a, true);
+                append_sort_key(db2, *c.first, b, true);
+                CHECK_EQ(da < db2, kb < ka);
+            }
+    // 複数キー: 前のキーが優先される
+    std::string k1, k2;
+    append_sort_key(k1, text, "a");
+    append_sort_key(k1, text, "z");
+    append_sort_key(k2, text, "ab");
+    append_sort_key(k2, text, "a");
+    CHECK(k1 < k2);
 }
 
 static void test_storage_json_compat()
@@ -609,6 +737,296 @@ static void test_storage_json_compat()
     CHECK(!decode_record(std::string("\x02\0\0\0", 4), d));
 }
 
+static void test_view_cache()
+{
+    std::string err;
+    const std::string path = temp_path();
+    Database db = make_empty_database("Cache");
+    const int name = db.fields[0].id;
+    const int n = 2500;
+    for (int i = 0; i < n; ++i) db.set_raw(db.add_record(), name, "v" + std::to_string((i * 37) % n));
+    DbStorage st;
+    CHECK(st.create(path, db, FileFormat::Indexed, &err));
+
+    View v = db.view();
+    v.sort = {{name, true}};
+    std::vector<int> ids = db.view_record_ids(v);
+    CHECK(st.save_view(db, v, ids, &err));
+    st.close();
+
+    // 開き直すと全件を読まずに保存した結果を使う
+    {
+        DbStorage other;
+        Database back;
+        CHECK(other.open(path, back, &err));
+        CHECK(back.view_record_ids(v) == ids);
+        CHECK_EQ(back.records_read(), uint64_t(0));
+        View other_view = v;
+        other_view.sort[0].descending = false; // 鍵が違えば使わない
+        CHECK(back.view_record_ids(other_view).size() == size_t(n));
+        CHECK_EQ(back.records_read(), uint64_t(n));
+    }
+
+    // レコードを書いたら使わない (結果は正しく計算し直す)
+    {
+        DbStorage other;
+        Database back;
+        CHECK(other.open(path, back, &err));
+        back.set_raw(*back.record_by_id(ids.back()), name, "zzzz");
+        CHECK(back.view_record_ids(v) != ids); // 未保存の変更があれば使わない
+        CHECK(other.save(back, &err));
+        const uint64_t before = back.records_read();
+        std::vector<int> fresh = back.view_record_ids(v);
+        CHECK(back.records_read() > before);
+        CHECK_EQ(fresh.front(), ids.back());
+        CHECK(other.save_view(back, v, fresh, &err));
+        other.close();
+        DbStorage again;
+        Database third;
+        CHECK(again.open(path, third, &err));
+        CHECK(third.view_record_ids(v) == fresh);
+        CHECK_EQ(third.records_read(), uint64_t(0));
+        // フィールド定義を変えても使わない
+        third.fields[0].name = "Renamed";
+        CHECK(third.view_record_ids(v) == fresh);
+        CHECK(third.records_read() > 0);
+    }
+
+    // インデックスが壊れて全走査で開いても、版が一致すれば使える
+    {
+        std::fstream io(path, std::ios::binary | std::ios::in | std::ios::out);
+        io.seekp(16);
+        io.write("\xFF\xFF\xFF\xFF", 4);
+    }
+    {
+        DbStorage other;
+        Database back;
+        CHECK(other.open(path, back, &err));
+        std::vector<int> r = back.view_record_ids(v);
+        CHECK_EQ(r.size(), size_t(n));
+        CHECK_EQ(back.value(*back.record_by_id(r.front()), name), std::string("zzzz"));
+    }
+    std::remove(path.c_str());
+
+    // 別のファイルにつながった Database は書かない
+    {
+        Database other_db = make_sample_database();
+        const std::string opath = temp_path();
+        DbStorage a, b;
+        Database x = make_sample_database();
+        CHECK(a.create(opath, other_db, FileFormat::Indexed, &err));
+        const std::string bpath = temp_path();
+        CHECK(b.create(bpath, x, FileFormat::Indexed, &err));
+        x.title = "changed";
+        CHECK(!a.save(x, &err));
+        CHECK(!a.save_view(x, x.view(), x.record_ids()));
+        CHECK(b.save(x, &err));
+        std::remove(opath.c_str());
+        std::remove(bpath.c_str());
+    }
+
+    // 件数が少なければ保存しない
+    Database small = make_sample_database();
+    const std::string spath = temp_path();
+    DbStorage sst;
+    CHECK(sst.create(spath, small, FileFormat::Indexed, &err));
+    View sv = small.view();
+    sv.sort = {{small.fields[0].id, false}};
+    CHECK(!sst.save_view(small, sv, small.view_record_ids(sv)));
+    sst.close();
+    std::remove(spath.c_str());
+}
+
+static void test_csv_stream()
+{
+    // CsvReader は parse_csv と同じ規則
+    const std::string text = "\xEF\xBB\xBFName,Note\r\n\"a,b\",\"line1\nline2\"\r\n\r\nplain,\"q\"\"x\"\nlast,end";
+    auto rows = parse_csv(text);
+    CHECK_EQ(rows.size(), size_t(4));
+    CHECK_EQ(rows[1][0], std::string("a,b"));
+    CHECK_EQ(rows[1][1], std::string("line1\nline2"));
+    CHECK_EQ(rows[2][1], std::string("q\"x"));
+    CHECK_EQ(rows[3][1], std::string("end"));
+    // 1 バイトずつしか読めなくても同じ
+    size_t pos = 0;
+    CsvReader slow([&](char *buf, size_t) -> size_t {
+        if (pos >= text.size()) return 0;
+        buf[0] = text[pos++];
+        return 1;
+    });
+    std::vector<std::string> row;
+    size_t k = 0;
+    while (slow.next(row)) {
+        CHECK(k < rows.size() && row == rows[k]);
+        ++k;
+    }
+    CHECK_EQ(k, rows.size());
+    CHECK_EQ(slow.bytes_read(), uint64_t(text.size()));
+
+    // ファイルから取り込む: インデックス付き形式に、少しずつ書き出しながら
+    std::string err;
+    const std::string csv = temp_path();
+    {
+        std::ofstream out(csv, std::ios::binary);
+        out << "Title,Price,Day,Memo\r\n";
+        for (int i = 0; i < 5000; ++i)
+            out << "Book " << i << "," << (i % 100) << ",2026-01-" << (1 + i % 28) << ",\"m\n" << i << "\"\r\n";
+    }
+    const std::string path = temp_path();
+    Database empty;
+    empty.title = "FromCsv";
+    DbStorage st;
+    CHECK(st.create(path, empty, FileFormat::Indexed, &err));
+    empty.cache_limit = 64;
+    uint64_t last_done = 0, calls = 0;
+    empty.progress_hook = [&](uint64_t done, uint64_t total, bool) {
+        CHECK(done <= total);
+        CHECK(done >= last_done);
+        last_done = done;
+        ++calls;
+        return true;
+    };
+    CHECK_EQ(empty.import_csv(csv, &err), 5000);
+    CHECK(calls > 0);
+    CHECK(empty.dirty_record_ids().size() <= 1000); // 途中で書き出している
+    CHECK(st.save(empty, &err));
+    CHECK(empty.cached_records() <= 64);
+    CHECK_EQ(empty.field_by_name("Price")->type, FieldType::Number);
+    CHECK_EQ(empty.field_by_name("Day")->type, FieldType::Date);
+    CHECK_EQ(empty.field_by_name("Memo")->type, FieldType::Note);
+    {
+        DbStorage other;
+        Database back;
+        CHECK(other.open(path, back, &err));
+        CHECK_EQ(back.record_count(), size_t(5000));
+        const Record *r = back.record_by_id(back.record_ids()[4999]);
+        CHECK_EQ(back.value(*r, back.field_by_name("Title")->id), std::string("Book 4999"));
+        CHECK_EQ(back.value(*r, back.field_by_name("Day")->id), std::string("2026-01-16"));
+        CHECK_EQ(back.value(*r, back.field_by_name("Memo")->id), std::string("m\n4999"));
+        CHECK_EQ(back.view().columns.size(), size_t(3)); // ノート以外が列になる
+    }
+    st.close();
+    std::remove(path.c_str());
+    std::remove(csv.c_str());
+    Database none;
+    CHECK_EQ(none.import_csv("/nonexistent/x.csv", &err), -1);
+}
+
+static void test_cancel()
+{
+    std::string err;
+    const std::string path = temp_path();
+    Database db = make_empty_database("Cancel");
+    const int name = db.fields[0].id;
+    const int n = 20000;
+    for (int i = 0; i < n; ++i) db.set_raw(db.add_record(), name, "r" + std::to_string(n - i));
+    DbStorage st;
+    CHECK(st.create(path, db, FileFormat::Indexed, &err));
+
+    // 3 回目の知らせで中断する
+    int calls = 0;
+    bool saw_uncancellable = false;
+    db.progress_hook = [&](uint64_t, uint64_t, bool cancellable) {
+        if (!cancellable) saw_uncancellable = true;
+        return ++calls < 3;
+    };
+    View v = db.view();
+    v.sort = {{name, false}};
+    std::string verr;
+    std::vector<int> ids = db.view_record_ids(v, &verr);
+    CHECK(db.cancelled());
+    CHECK_EQ(verr, std::string("Cancelled"));
+    CHECK(ids == db.record_ids()); // 並べ替えていない並び
+    CHECK_EQ(calls, 3);
+    // 中断済みのあいだは続きの処理もすぐやめる
+    CHECK_EQ(db.find_record(db.record_ids(), 0, "r1"), -1);
+    CHECK_EQ(calls, 3);
+
+    // 保存は中断しない (中断済みでも書ける)
+    db.set_raw(*db.record_by_id(db.record_ids()[0]), name, "changed");
+    CHECK(st.save(db, &err));
+    CHECK_EQ(st.last_save().records_written, 1);
+    CHECK(db.cancelled()); // 保存のあとも中断の状態は戻る
+    // JSON は途中までのものを作らない
+    CHECK(db.to_json().find("\"r1\"") != std::string::npos);
+
+    db.reset_cancel();
+    db.progress_hook = [&](uint64_t, uint64_t, bool) { return true; };
+    CHECK_EQ(db.view_record_ids(v).size(), size_t(n));
+    CHECK(!db.cancelled());
+
+    // CSV の書き出しを中断するとファイルを作らない
+    calls = -1000;
+    db.progress_hook = [&](uint64_t, uint64_t, bool) { return ++calls < -995; };
+    const std::string csv = path + ".csv";
+    CHECK(!db.export_csv(csv, nullptr, &err));
+    CHECK_EQ(err, std::string("Cancelled"));
+    CHECK(!std::ifstream(csv).good());
+    CHECK(!std::ifstream(csv + ".tmp").good());
+
+    // 形式の変換を中断すると元のまま
+    db.reset_cancel();
+    calls = -1000;
+    const std::string jpath = path + ".cdb";
+    CHECK(!st.convert(db, FileFormat::Json, jpath, &err));
+    CHECK_EQ(err, std::string("Cancelled"));
+    CHECK(db.has_source());
+    CHECK(!std::ifstream(jpath).good());
+    CHECK(std::ifstream(path).good());
+
+    // 中断できない範囲では戻り値を無視する
+    db.reset_cancel();
+    db.progress_hook = [&](uint64_t, uint64_t, bool cancellable) {
+        if (!cancellable) saw_uncancellable = true;
+        return false;
+    };
+    {
+        const Database::NoCancelScope scope(db);
+        size_t count = 0;
+        CHECK(db.for_each_record([&](const Record &) {
+            ++count;
+            return true;
+        }));
+        CHECK_EQ(count, size_t(n));
+    }
+    CHECK(saw_uncancellable);
+    CHECK(!db.cancelled());
+
+    // CSV の取り込み: 型の推定中に中断したら何も残さない、取り込み中ならそこまで残す
+    const std::string in = path + ".in.csv";
+    {
+        std::ofstream out(in, std::ios::binary);
+        out << "Title,Extra\r\n";
+        for (int i = 0; i < 30000; ++i) out << "Item " << i << ",x" << i << "\r\n";
+    }
+    db.reset_cancel();
+    const size_t fields_before = db.fields.size();
+    const size_t records_before = db.record_count();
+    db.progress_hook = [&](uint64_t done, uint64_t total, bool) { return done * 2 < total / 2; }; // 推定の途中
+    CHECK_EQ(db.import_csv(in, &err), -1);
+    CHECK_EQ(err, std::string("Cancelled"));
+    CHECK_EQ(db.fields.size(), fields_before);
+    CHECK_EQ(db.record_count(), records_before);
+    db.reset_cancel();
+    db.progress_hook = [&](uint64_t done, uint64_t total, bool) { return done * 4 < total * 3; }; // 取り込みの途中
+    const int got = db.import_csv(in, &err);
+    CHECK(db.cancelled());
+    CHECK(got > 0 && got < 30000);
+    CHECK_EQ(db.record_count(), records_before + static_cast<size_t>(got));
+    db.progress_hook = nullptr;
+    db.reset_cancel();
+    CHECK(st.save(db, &err));
+    {
+        DbStorage other;
+        Database back;
+        CHECK(other.open(path, back, &err));
+        CHECK_EQ(back.record_count(), db.record_count());
+    }
+    st.close();
+    std::remove(in.c_str());
+    std::remove(path.c_str());
+}
+
 int main()
 {
     test_normalize();
@@ -621,7 +1039,12 @@ int main()
     test_clip();
     test_save_load();
     test_csv();
+    test_sort_key();
     test_storage();
+    test_storage_large();
+    test_view_cache();
+    test_csv_stream();
+    test_cancel();
     test_storage_json_compat();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

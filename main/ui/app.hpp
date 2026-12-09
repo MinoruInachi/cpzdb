@@ -7,6 +7,8 @@
 #include "ui_app_page.hpp"
 #include "widgets.hpp"
 
+#include <chrono>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -42,7 +44,9 @@ private:
     void scan_files();
     bool open_file(const std::string &path, bool quiet = false);
     void save();
-    void save_record(int record_id); // 1 件だけ書く (インデックス付き形式なら追記のみ)
+    void remember_view();
+    bool show_progress(uint64_t done, uint64_t total, bool cancellable);
+    void poll_keys(bool cancellable);
     void convert_format();
     void remember_last();
     void create_database(const std::string &title, Database db);
@@ -54,6 +58,7 @@ private:
 
     // ---- レコード ----
     void refresh_ids(int keep_record_id = 0);
+    void refresh_record(int record_id, bool select = true);
     int current_record_id() const;
     int view_index_of(int record_id) const;
     void add_record();
@@ -144,6 +149,14 @@ private:
     std::string path_;
     Database db_;
     DbStorage store_;
+    std::chrono::steady_clock::time_point progress_start_, progress_last_, progress_drawn_;
+    lv_obj_t *progress_box_ = nullptr;
+    lv_obj_t *progress_label_ = nullptr;
+    lv_timer_t *progress_timer_ = nullptr;
+    bool polling_keys_ = false;        // poll_keys の中 (長い処理の途中)
+    bool polling_cancellable_ = false;
+    bool cancel_requested_ = false;    // Esc で中断を求められた
+    bool view_incomplete_ = false;     // ids_ は中断したため抽出・並べ替えをしていない
     bool has_db_ = false;
     Mode mode_ = Mode::Files;
     Mode clips_return_ = Mode::List;

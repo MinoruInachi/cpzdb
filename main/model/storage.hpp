@@ -25,7 +25,13 @@
 //   レコード  : u32 値の数, { u32 field_id, u32 バイト数, UTF-8 }...
 //   削除      : ペイロードなし
 //   インデックス: u32 next_record_id, u64 スキーマチャンクの位置, u32 件数,
-//                { u32 id, u32 ペイロード長, u64 チャンク位置 }... (レコードの並び順)
+//                { u32 id, u32 ペイロード長, u64 チャンク位置 }... (レコードの並び順),
+//                u64 ビューの結果チャンクの位置 (0 ならなし), u64 データの版
+//   ビューの結果 ('V'): u64 データの版, u32 鍵の長さ, 鍵, u32 件数, { u32 id }...
+//
+// データの版は、ファイル先頭からのレコード/削除チャンクの数。ビューの結果は、保存したときの版と
+// 今の版が同じ (その後レコードが書かれていない) で、鍵 (フィールド定義・抽出条件・並べ替え) が
+// 一致するときだけ使う。開き直したときに全件を読んで並べ替え直さずに済む。
 //
 // 開くときはヘッダーの指すインデックスを読み、その後ろに追記されたチャンクを順に反映する。
 // 書き込み途中で電源が切れて末尾が壊れていたら、壊れたチャンクから後ろを捨てる。
@@ -38,7 +44,6 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace cpzdb {
@@ -54,21 +59,22 @@ bool detect_file_format(const std::string &path, FileFormat &out, std::string *e
 
 // レコードのペイロード (値の部分) の符号化
 std::string encode_record(const Record &record);
+void encode_record(const Record &record, std::string &out);
 bool decode_record(const std::string &payload, Record &out);
 
 // インデックス付き形式のファイルを、レコード単位で読み書きする。
 // 書き込み (put_* / remove_record) は末尾への追記で、sync() までは永続化を保証しない。
-class IndexedFile
+// メモリに持つのはインデックス (1 件 16 バイト) と並び順 (1 件 4 バイト) だけ。
+class IndexedFile : public RecordSource
 {
 public:
     IndexedFile() = default;
-    ~IndexedFile();
+    ~IndexedFile() override;
     IndexedFile(const IndexedFile &) = delete;
     IndexedFile &operator=(const IndexedFile &) = delete;
 
-    // スキーマとレコードから新しいファイルを作る (一時ファイルに書いて置き換える)
-    static bool create(const std::string &path, const std::string &schema, const std::vector<Record> &records,
-                       int next_record_id, std::string *error = nullptr);
+    // db のスキーマとレコードから新しいファイルを作る (一時ファイルに 1 件ずつ書いて置き換える)
+    static bool create(const std::string &path, const Database &db, std::string *error = nullptr);
 
     bool open(const std::string &path, std::string *error = nullptr);
     void close();
@@ -78,18 +84,24 @@ public:
     // ---- 読み込み ----
     const std::string &schema() const { return schema_; }
     const std::vector<int> &record_ids() const { return order_; } // ファイル上の並び順
-    bool has_record(int id) const { return index_.count(id) != 0; }
     size_t record_count() const { return order_.size(); }
-    // インデックスで位置を引いて 1 件だけ読む
-    bool read_record(int id, Record &out, std::string *error = nullptr) const;
     int next_record_id() const { return next_record_id_; }
+    bool has_record(int id) const override { return find(id) != nullptr; }
+    // インデックスで位置を引いて 1 件だけ読む
+    bool read_record(int id, Record &out, std::string *error = nullptr) const override;
+    // まとめて読む (ファイル上の位置順に読むので、ばらばらに読むより速い)
+    bool read_records(const std::vector<int> &ids, std::vector<Record> &out,
+                      std::string *error = nullptr) const override;
+    bool cached_view(const std::string &key, std::vector<int> &ids) const override;
+    uint64_t record_version() const { return record_version_; }
 
     // ---- 書き込み (追記) ----
     bool put_schema(const std::string &schema, std::string *error = nullptr);
     bool put_record(const Record &record, std::string *error = nullptr);
-    bool put_record_payload(int id, const std::string &payload, std::string *error = nullptr);
     bool remove_record(int id, std::string *error = nullptr);
-    // レコードの並び順を変える (次の checkpoint() でファイルに残る)
+    // ビューの結果を保存する (前に保存したものは置き換わる)
+    bool put_view(const std::string &key, const std::vector<int> &ids, std::string *error = nullptr);
+    // レコードの並び順を変える (次の checkpoint() でファイルに残る)。同じ id の集合でなければ false。
     bool set_order(const std::vector<int> &ids);
     bool sync(std::string *error = nullptr);
     // 現在のインデックスを追記し、ヘッダーをそこへ向ける
@@ -97,24 +109,29 @@ public:
 
     // ---- 状態 ----
     uint64_t file_size() const { return end_; }
-    uint64_t live_bytes() const;          // 生きているチャンクの合計 (ヘッダー込み)
+    uint64_t live_bytes() const; // 生きているチャンクの合計 (ヘッダー込み)
     int pending_chunks() const { return pending_; } // 最後のインデックスより後のチャンク数
+    uint64_t pending_bytes() const { return pending_bytes_; } // 同じくそのバイト数
+    uint64_t index_bytes() const;     // インデックスチャンクの大きさ
+    bool wants_checkpoint() const;    // インデックスを書き直した方がよいか
     bool order_dirty() const { return order_dirty_; }
     bool recovered() const { return recovered_; } // 開いたときに壊れた部分を捨てた / 全走査した
 
 private:
-    struct Entry
+    struct Entry // id の昇順に並べる
     {
-        uint64_t offset = 0; // チャンクの位置
+        int id = 0;
         uint32_t length = 0; // ペイロード長
+        uint64_t offset = 0; // チャンクの位置
     };
+    const Entry *find(int id) const;
     bool append_chunk(uint32_t tag, uint32_t id, const std::string &payload, uint64_t &offset,
                       std::string *error);
     bool read_chunk(uint64_t offset, uint32_t &tag, uint32_t &id, std::string &payload) const;
     bool load_index(uint64_t offset);
     // offset から末尾までのチャンクを反映する。壊れたチャンクの位置で止まり、その位置を返す。
     uint64_t replay(uint64_t offset);
-    void apply(uint32_t tag, uint32_t id, uint64_t offset, const std::string &payload);
+    void apply(uint32_t tag, uint32_t id, uint64_t offset, uint32_t length, const std::string *schema);
     void reset_state();
 
     int fd_ = -1;
@@ -122,18 +139,25 @@ private:
     std::string path_;
     std::string schema_;
     uint64_t schema_offset_ = 0;
-    std::unordered_map<int, Entry> index_;
+    std::vector<Entry> index_;
     std::vector<int> order_;
+    uint64_t record_bytes_ = 0; // 生きているレコードチャンクの合計
     int next_record_id_ = 1;
     uint64_t end_ = 0;
     uint64_t generation_ = 0;
     int pending_ = 0;
+    uint64_t pending_bytes_ = 0;
+    uint64_t index_end_ = 0; // 最後のインデックスチャンクの終わり
+    uint64_t record_version_ = 0;
+    uint64_t view_offset_ = 0;
+    uint32_t view_length_ = 0;
     bool order_dirty_ = false;
     bool recovered_ = false;
 };
 
 // アプリから使う保存先。形式を問わず open / save で Database と同期する。
-// インデックス付き形式では、前回保存したときから変わったレコードとスキーマだけを書く。
+// インデックス付き形式では Database はレコードを必要な分だけ読み (RecordSource)、
+// 保存では変更のあったレコードとスキーマだけを書く。
 class DbStorage
 {
 public:
@@ -150,16 +174,18 @@ public:
     DbStorage(const DbStorage &) = delete;
     DbStorage &operator=(const DbStorage &) = delete;
 
-    // 形式を判定して読み込む
+    // 形式を判定して読み込む。インデックス付き形式ならレコードは読まずに db をファイルにつなぐ。
     bool open(const std::string &path, Database &db, std::string *error = nullptr);
-    // db を指定の形式で path に書き (既存のファイルは置き換え)、そのファイルを開いた状態にする
-    bool create(const std::string &path, const Database &db, FileFormat format, std::string *error = nullptr);
+    // db を指定の形式で path に書き (既存のファイルは置き換え)、そのファイルを開いた状態にする。
+    // JSON 形式にするときは、db の全レコードをメモリに読み込む。
+    bool create(const std::string &path, Database &db, FileFormat format, std::string *error = nullptr);
     // 開いているファイルを別の形式で new_path に書き直し、元のファイルを消す
-    bool convert(const Database &db, FileFormat format, const std::string &new_path, std::string *error = nullptr);
+    bool convert(Database &db, FileFormat format, const std::string &new_path, std::string *error = nullptr);
     // 変更を書く。JSON 形式なら全体、インデックス付き形式なら変わった分だけ。
-    bool save(const Database &db, std::string *error = nullptr);
-    // 1 件だけ書く (db にないレコードはファイルからも消す)。JSON 形式なら全体を書く。
-    bool save_record(const Database &db, int record_id, std::string *error = nullptr);
+    bool save(Database &db, std::string *error = nullptr);
+    // ビューの結果 ids を保存しておく (インデックス付き形式で、件数が多く、未保存の変更がないときだけ)。
+    // 次に開いたとき、レコードが変わっていなければ view_record_ids() が全件を読まずにこれを返す。
+    bool save_view(Database &db, const View &view, const std::vector<int> &ids, std::string *error = nullptr);
     void close();
 
     bool is_open() const { return !path_.empty(); }
@@ -169,17 +195,14 @@ public:
     IndexedFile *indexed() { return file_.get(); }
 
 private:
-    bool write_changed_record(const Record &record);
-    bool finish_indexed_save(const Database &db, std::string *error);
-    void remember(const Database &db);
-    void detach(const std::string &next_path);
+    bool save_indexed(Database &db, std::string *error);
+    void attach(Database &db, const std::string &path, FileFormat format, std::shared_ptr<IndexedFile> file);
 
     std::string path_;
     FileFormat format_ = FileFormat::Indexed;
-    std::unique_ptr<IndexedFile> file_;
-    std::string schema_;                            // 最後に書いたスキーマ
-    std::unordered_map<int, uint64_t> record_hash_; // 最後に書いたレコードのハッシュ
-    std::string write_error_;
+    std::shared_ptr<IndexedFile> file_;
+    std::string schema_; // 最後に書いたスキーマ
+    std::shared_ptr<int> alive_; // flush_hook が閉じた後の保存先を呼ばないための印
     SaveStats stats_;
 };
 
