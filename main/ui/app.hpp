@@ -131,6 +131,8 @@ private:
 
     // ---- 描画 (モード別) ----
     void render_files();
+    // 一覧の列の幅 (px)
+    int col_px(const Field &field, int width_chars) const;
     void render_list();
     void render_card();
     void render_design();

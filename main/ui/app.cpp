@@ -67,10 +67,6 @@ std::string file_mtime(const std::string &path)
     return buf;
 }
 
-int col_px(int width_chars)
-{
-    return std::max(2, width_chars) * kCharPx + 6;
-}
 
 bool is_text_like(FieldType t)
 {
@@ -1721,6 +1717,26 @@ void DbApp::render_files()
     panel_.set_hint("Ent:Open N:New I:From CSV D:Delete Esc:Quit");
 }
 
+int DbApp::col_px(const Field &field, int width_chars) const
+{
+    // 幅は「半角 width_chars 文字 × 6px」。本文のフォントはプロポーショナルで、英字はほぼこれに
+    // 収まるが、数字は 1 文字 約 7px あるので、日付・時刻・数値は実際の字幅で測って足りなければ広げる。
+    const int chars = std::max(2, width_chars);
+    const int base = chars * kCharPx + 6;
+    std::string sample;
+    switch (field.type) {
+    case FieldType::Date: sample = std::string("0000-00-00").substr(0, static_cast<size_t>(chars)); break;
+    case FieldType::Time: sample = std::string("00:00").substr(0, static_cast<size_t>(chars)); break;
+    case FieldType::Number: sample = std::string(static_cast<size_t>(chars), '0'); break;
+    default: return base;
+    }
+    lv_point_t size{};
+    lv_text_get_size(&size, sample.c_str(), fonts_.body(), 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    // RowPanel::layout_row はセルの幅から左寄せで 4px、右寄せ (数値) で 8px 引いて文字を置く
+    const int pad = field.type == FieldType::Number ? 8 : 4;
+    return std::max(base, static_cast<int>(size.x) + pad + 1);
+}
+
 void DbApp::render_list()
 {
     const View &v = db_.view();
@@ -1730,7 +1746,7 @@ void DbApp::render_list()
     for (size_t c = static_cast<size_t>(hscroll_); c < v.columns.size(); ++c) {
         const Field *f = db_.field_by_id(v.columns[c].field_id);
         if (!f) continue;
-        const int w = col_px(v.columns[c].width);
+        const int w = col_px(*f, v.columns[c].width);
         fields.push_back(f);
         widths.push_back(w);
         header.push_back({f->name, w, f->type == FieldType::Number});
