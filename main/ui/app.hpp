@@ -2,13 +2,17 @@
 // cpzdb アプリ本体: 画面モードの切り替えとキー操作
 #pragma once
 
+#include "backup.hpp"
 #include "database.hpp"
 #include "storage.hpp"
+#include "trash.hpp"
 #include "ui_app_page.hpp"
+#include "undo.hpp"
 #include "widgets.hpp"
 
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -42,6 +46,15 @@ private:
     // ---- ファイル ----
     std::string db_path(const std::string &name) const;
     void scan_files();
+    void delete_file(const std::string &name); // ごみ箱に移す
+    void show_trash();
+    void show_backups(bool all);
+    // ごみ箱・控えのファイルを選んだときのメニュー
+    using StoredFileFn = bool (*)(const std::string &data_dir, const std::string &id, std::string *error);
+    using RestoreFn = bool (*)(const std::string &data_dir, const std::string &id, std::string &restored,
+                               std::string *error);
+    void show_stored_file(const StampedFile &file, const std::string &when, RestoreFn restore, StoredFileFn erase);
+    void backup_before_change(const Database &db, bool force);
     bool open_file(const std::string &path, bool quiet = false);
     void save();
     void remember_view();
@@ -65,6 +78,8 @@ private:
     void duplicate_record();
     void delete_record();
     void drop_blank_record(int record_id);
+    void undo(bool redo); // true ならやり直し
+    void after_remove(int record_id, int view_index); // 消した後の一覧・カードの選択を直す
     void find_prompt();
     void find_next();
     void show_main_menu();
@@ -151,6 +166,9 @@ private:
     std::string path_;
     Database db_;
     DbStorage store_;
+    std::map<std::string, std::string> backup_days_; // ファイルごとの、控えを取ったか調べた日
+    std::string backup_error_; // 控えを取れなかった理由
+    UndoHistory undo_; // 開いているファイルのレコードの変更
     std::chrono::steady_clock::time_point progress_start_, progress_last_, progress_drawn_;
     lv_obj_t *progress_box_ = nullptr;
     lv_obj_t *progress_label_ = nullptr;

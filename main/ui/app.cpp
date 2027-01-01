@@ -34,6 +34,12 @@ bool is_db_file(const std::string &name)
            ends_with(name, file_format_extension(FileFormat::Json));
 }
 
+std::string size_text(uint64_t bytes)
+{
+    return bytes < 1024 * 1024 ? std::to_string((bytes + 1023) / 1024) + " KB"
+                               : std::to_string(bytes / (1024 * 1024)) + " MB";
+}
+
 std::string strip_ext(const std::string &name)
 {
     const size_t dot = name.find_last_of('.');
@@ -118,6 +124,8 @@ const char *kHelp =
     " Enter/Tab card view   1-9 switch view\n"
     " A add  P duplicate  D delete\n"
     " S find  N find next\n"
+    " U undo  Shift+U redo (add, duplicate, delete,\n"
+    "   edit; also on card)\n"
     " V select view  E edit view\n"
     " G design fields (L there: form layout)\n"
     " L smart clip\n"
@@ -165,7 +173,11 @@ const char *kHelp =
     " *.cdb: JSON format of earlier versions;\n"
     " stays JSON. Menu converts between the two.\n"
     " Esc cancels a long operation (Working... box).\n"
-    " CSV import/export also uses ~/cpzdb.\n";
+    " CSV import/export also uses ~/cpzdb.\n"
+    " In the file list, D moves a file to the trash\n"
+    " and T shows the trash (restore / delete).\n"
+    " B shows the backups made before the first\n"
+    " change of each day (the last 5 are kept).\n";
 
 } // namespace
 
@@ -227,6 +239,7 @@ DbApp::DbApp()
     data_dir_ = env_dir && *env_dir ? env_dir : std::string(home && *home ? home : "/tmp") + "/cpzdb";
     while (data_dir_.size() > 1 && data_dir_.back() == '/') data_dir_.pop_back();
     mkdir_p(data_dir_);
+    store_.before_save = [this](const Database &db) { backup_before_change(db, false); };
 
     // 前回のファイルを開く。初回はサンプルを作る。
     std::string last;
@@ -396,6 +409,113 @@ void DbApp::scan_files()
     files_sel_ = std::clamp(files_sel_, 0, std::max(0, static_cast<int>(files_.size()) - 1));
 }
 
+void DbApp::delete_file(const std::string &name)
+{
+    std::string error;
+    if (!move_to_trash(data_dir_, name, &error)) {
+        flash(error, true);
+        return;
+    }
+    // 開いているファイルは移した後で閉じる (閉じるときの書き込みも、移した先のファイルに入る)
+    if (has_db_ && db_path(name) == path_) {
+        store_.close();
+        has_db_ = false;
+    }
+    scan_files();
+    flash("Moved to trash (T:Trash)");
+}
+
+void DbApp::show_trash()
+{
+    const std::vector<StampedFile> files = list_trash(data_dir_);
+    if (files.empty()) {
+        flash("Trash is empty");
+        return;
+    }
+    std::vector<MenuItem> items;
+    for (const auto &f : files) items.push_back({fit_width(f.name, 24), f.time.substr(0, 10)});
+    items.push_back({"Empty trash", ""});
+    modals_->push<MenuModal>("Trash (Enter: restore or delete)", items, [this, files](int index) {
+        if (index < static_cast<int>(files.size())) {
+            show_stored_file(files[static_cast<size_t>(index)], "Deleted ", restore_from_trash, delete_from_trash);
+            return;
+        }
+        const std::string what = files.size() == 1 ? "1 file" : "all " + std::to_string(files.size()) + " files";
+        modals_->push<ConfirmModal>("Permanently delete " + what + " in the trash?", [this, files] {
+            std::string error;
+            bool ok = true;
+            for (const auto &f : files) ok = delete_from_trash(data_dir_, f.id, &error) && ok;
+            flash(ok ? "Trash emptied" : error, !ok);
+        });
+    });
+}
+
+void DbApp::show_backups(bool all)
+{
+    const std::string name = files_.empty() ? "" : files_[static_cast<size_t>(files_sel_)];
+    if (name.empty()) all = true;
+    const std::vector<StampedFile> every = list_backups(data_dir_);
+    const std::vector<StampedFile> files = all ? every : list_backups(data_dir_, name);
+    if (every.empty()) {
+        flash(backup_error_.empty() ? "No backups yet" : backup_error_, !backup_error_.empty());
+        return;
+    }
+    std::vector<MenuItem> items;
+    for (const auto &f : files) {
+        if (all) items.push_back({fit_width(f.name, 24), f.time.substr(0, 10)});
+        else items.push_back({f.time, size_text(f.size)});
+    }
+    const bool others = every.size() > files.size();
+    if (others) items.push_back({"Show all files", std::to_string(every.size())});
+    modals_->push<MenuModal>(all ? "Backups (all files)" : "Backups: " + fit_width(strip_ext(name), 24), items,
+                             [this, files](int index) {
+        if (index < static_cast<int>(files.size()))
+            show_stored_file(files[static_cast<size_t>(index)], "Made ", restore_backup, delete_backup);
+        else show_backups(true);
+    });
+    if (!backup_error_.empty()) flash(backup_error_, true);
+}
+
+void DbApp::show_stored_file(const StampedFile &file, const std::string &when, RestoreFn restore, StoredFileFn erase)
+{
+    const std::vector<MenuItem> items = {{"Restore", ""},
+                                         {"Delete permanently", ""},
+                                         {when + file.time, size_text(file.size)}};
+    modals_->push<MenuModal>(fit_width(file.name, 34), items, [this, file, when, restore, erase](int index) {
+        if (index == 0) {
+            std::string error, restored;
+            if (!restore(data_dir_, file.id, restored, &error)) {
+                flash(error, true);
+                return;
+            }
+            scan_files();
+            const auto it = std::find(files_.begin(), files_.end(), restored);
+            if (it != files_.end()) files_sel_ = static_cast<int>(it - files_.begin());
+            flash("Restored " + restored);
+        } else if (index == 1) {
+            modals_->push<ConfirmModal>("Permanently delete \"" + fit_width(file.name, 24) + "\" (" + file.time + ")?",
+                                        [this, file, erase] {
+                std::string error;
+                const bool ok = erase(data_dir_, file.id, &error);
+                flash(ok ? "Deleted permanently" : error, !ok);
+            });
+        } else {
+            show_stored_file(file, when, restore, erase); // 情報の行
+        }
+    });
+}
+
+void DbApp::backup_before_change(const Database &db, bool force)
+{
+    if (!has_db_ || path_ != store_.path()) return;
+    const std::string today = today_string();
+    std::string &done = backup_days_[path_];
+    if (done == today || (!force && !store_.has_changes(db))) return;
+    done = today; // 失敗しても、保存のたびにはやり直さない
+    backup_error_.clear();
+    make_daily_backup(data_dir_, path_.substr(path_.find_last_of('/') + 1), &backup_error_);
+}
+
 void DbApp::remember_view()
 {
     // 大きなデータベースで並べ替え・抽出したビューは、結果を保存して次に開くときに使う
@@ -482,6 +602,7 @@ bool DbApp::open_file(const std::string &path, bool quiet)
         return false;
     }
     db_ = std::move(db);
+    undo_.clear();
     db_.progress_hook = [this](uint64_t done, uint64_t total, bool cancellable) {
         return show_progress(done, total, cancellable);
     };
@@ -507,7 +628,9 @@ void DbApp::save()
 {
     if (!has_db_) return;
     std::string error;
+    const std::string backup_error = backup_error_;
     if (!store_.save(db_, &error)) flash(error, true);
+    else if (!backup_error_.empty() && backup_error_ != backup_error) flash(backup_error_, true);
 }
 
 
@@ -526,11 +649,13 @@ void DbApp::convert_format()
                               " format (" + new_name + ")?";
     modals_->push<ConfirmModal>(title, [this, to, new_path, new_name] {
         std::string error;
+        backup_before_change(db_, true);
         if (!store_.convert(db_, to, new_path, &error)) {
             flash(error, true);
             return;
         }
         path_ = new_path;
+        backup_days_[path_] = today_string(); // 変換する前に取った
         remember_last();
         scan_files();
         flash("Saved as " + new_name);
@@ -567,6 +692,7 @@ void DbApp::create_database(const std::string &title, Database db)
         flash(error, true);
         return;
     }
+    backup_days_[path] = today_string(); // 作ったばかりのファイルの控えは要らない
     scan_files();
     open_file(path);
 }
@@ -620,6 +746,7 @@ void DbApp::choose_csv(bool into_current)
                 flash(error, true);
                 return;
             }
+            undo_.clear(); // 取り込みは取り消せない。U でその前の操作が戻ると紛らわしい
             const bool cancelled = db_.cancelled();
             save();
             refresh_ids();
@@ -716,6 +843,7 @@ void DbApp::add_record()
     }
     if (mode_ == Mode::Card) drop_blank_record(card_id_);
     const int id = db_.add_record().id;
+    undo_.note_added(id);
     refresh_record(id);
     entry_mode_ = true;
     open_card(id);
@@ -728,10 +856,12 @@ void DbApp::duplicate_record()
     const int id = current_record_id();
     if (!id) return;
     const int copy = db_.duplicate_record(id);
+    if (!copy) return;
+    undo_.note_added(copy, true);
     save();
     refresh_record(copy);
     if (mode_ == Mode::Card) card_id_ = copy;
-    flash("Record duplicated");
+    flash("Record duplicated (U:Undo)");
 }
 
 void DbApp::delete_record()
@@ -746,24 +876,69 @@ void DbApp::delete_record()
                 break;
             }
     modals_->push<ConfirmModal>("Delete record \"" + fit_width(label, 24) + "\"?", [this, id] {
-        int index = view_index_of(id);
+        const int index = view_index_of(id);
+        undo_.note_delete(db_, id);
         db_.remove_record(id);
         save();
-        refresh_record(id, false);
-        if (index < 0) index = list_sel_;
-        list_sel_ = std::clamp(index, 0, std::max(0, static_cast<int>(ids_.size()) - 1));
-        if (mode_ == Mode::Card) {
-            if (ids_.empty()) set_mode(Mode::List);
-            else card_id_ = ids_[static_cast<size_t>(list_sel_)];
-        }
-        flash("Deleted");
+        after_remove(id, index);
+        flash("Deleted (U:Undo)");
     });
+}
+
+void DbApp::after_remove(int record_id, int view_index)
+{
+    refresh_record(record_id, false);
+    if (view_index < 0) view_index = list_sel_;
+    list_sel_ = std::clamp(view_index, 0, std::max(0, static_cast<int>(ids_.size()) - 1));
+    if (mode_ == Mode::Card) {
+        if (ids_.empty()) set_mode(Mode::List);
+        else card_id_ = ids_[static_cast<size_t>(list_sel_)];
+    }
+}
+
+void DbApp::undo(bool redo)
+{
+    const int shown = current_record_id();
+    UndoHistory::Step step;
+    if (!(redo ? undo_.redo(db_, step) : undo_.undo(db_, step))) {
+        flash(redo ? "Nothing to redo" : "Nothing to undo", true);
+        return;
+    }
+    entry_mode_ = false;
+    const Field *field = db_.field_by_id(step.field_id);
+    std::string message = redo ? "Redone: " : "Undone: ";
+    switch (step.action) {
+    case UndoHistory::Action::Add: message += "add record"; break;
+    case UndoHistory::Action::Duplicate: message += "duplicate record"; break;
+    case UndoHistory::Action::Delete: message += "delete record"; break;
+    case UndoHistory::Action::Change: message += "edit " + (field ? fit_width(field->name, 16) : ""); break;
+    }
+    bool in_view = true;
+    if (db_.record_by_id(step.record_id)) { // 変わったところを見せる
+        refresh_record(step.record_id);
+        in_view = view_index_of(step.record_id) >= 0;
+        if (mode_ == Mode::Card) {
+            card_id_ = step.record_id;
+            if (field) card_sel_ = db_.field_index(field->id);
+        }
+    } else if (shown == step.record_id) {
+        after_remove(step.record_id, view_index_of(step.record_id));
+    } else { // 別のレコードを見ているなら、そのまま
+        refresh_record(step.record_id, false);
+        const int keep = view_index_of(shown);
+        if (keep >= 0) list_sel_ = keep;
+    }
+    if (!in_view) message += " (not in this view)";
+    else if (!redo) message += " (Shift+U:Redo)";
+    flash(message);
+    save(); // 失敗したらそのメッセージを出す
 }
 
 void DbApp::drop_blank_record(int record_id)
 {
     const Record *r = db_.record_by_id(record_id);
     if (r && r->values.empty()) {
+        undo_.note_drop_blank(db_, record_id);
         db_.remove_record(record_id);
         save();
         refresh_record(record_id, false);
@@ -881,6 +1056,8 @@ void DbApp::show_main_menu()
     add("Add record", "A", [this] { add_record(); });
     add("Duplicate record", "P", [this] { duplicate_record(); });
     add("Delete record", "D", [this] { delete_record(); });
+    add("Undo", "U", [this] { undo(false); });
+    add("Redo", "Shift+U", [this] { undo(true); });
     add("Find", "S", [this] { find_prompt(); });
     add("Find next", "N", [this] { find_next(); });
     add("Select view", "V", [this] { choose_view_menu(); });
@@ -935,7 +1112,9 @@ void DbApp::commit_field(int field_index, const std::string &raw)
 {
     const Record *r = db_.record_by_id(card_id_);
     if (!r || field_index < 0 || field_index >= static_cast<int>(db_.fields.size())) return;
-    db_.set_raw(*r, db_.fields[static_cast<size_t>(field_index)].id, raw);
+    const int field_id = db_.fields[static_cast<size_t>(field_index)].id;
+    undo_.note_change(db_, card_id_, field_id, raw);
+    db_.set_raw(*r, field_id, raw);
     save();
     refresh_record(card_id_);
 }
@@ -1187,6 +1366,7 @@ void DbApp::delete_field()
     const Field f = db_.fields[static_cast<size_t>(design_sel_)];
     modals_->push<ConfirmModal>("Delete field \"" + f.name + "\" and all its data?", [this, f] {
         db_.remove_field(f.id);
+        undo_.clear();
         for (auto &v : db_.views)
             if (v.columns.empty()) v.columns.push_back({db_.fields[0].id, db_.fields[0].width});
         save();
@@ -1201,6 +1381,7 @@ void DbApp::change_field_type(Field &field, FieldType type)
     if (field.type == type) return;
     // 途中でやめると値の型が混ざるので中断させない
     const Database::NoCancelScope no_cancel(db_);
+    undo_.clear(); // 前の型の値を戻さない
     field.type = type;
     if (type != FieldType::Note) field.form.h = 1;
     // ラジオ/カテゴリにしたときは既存の値を選択肢にする
@@ -1330,6 +1511,7 @@ bool DbApp::handle_common_record_keys(const Key &key)
     switch (key.code) {
     case KEY_A: add_record(); return true;
     case KEY_P: duplicate_record(); return true;
+    case KEY_U: undo(key.shift); return true;
     case KEY_D:
     case KEY_DELETE: delete_record(); return true;
     case KEY_S:
@@ -1379,17 +1561,10 @@ void DbApp::key_files(const Key &key)
     else if (key.code == KEY_I) choose_csv(false);
     else if (key.code == KEY_D && n) {
         const std::string name = files_[static_cast<size_t>(files_sel_)];
-        modals_->push<ConfirmModal>("Delete \"" + name + "\"?", [this, name] {
-            const std::string path = db_path(name);
-            if (path == path_) {
-                store_.close();
-                has_db_ = false;
-            }
-            std::remove(path.c_str());
-            scan_files();
-            flash("Deleted");
-        });
-    } else if (key.code == KEY_H || key.code == KEY_F1) show_help();
+        modals_->push<ConfirmModal>("Move \"" + name + "\" to trash?", [this, name] { delete_file(name); });
+    } else if (key.code == KEY_T) show_trash();
+    else if (key.code == KEY_B) show_backups(false);
+    else if (key.code == KEY_H || key.code == KEY_F1) show_help();
     else if (key.code == KEY_ESC) {
         if (has_db_) set_mode(Mode::List);
         else request_quit();
@@ -1707,7 +1882,7 @@ void DbApp::render_files()
         const bool json = ends_with(name, file_format_extension(FileFormat::Json));
         return Row{{strip_ext(name) + (json ? " (JSON)" : ""), 200}, {file_mtime(db_path(name)), 0}};
     }, files_sel_, -1, "No databases (N:New)");
-    panel_.set_hint("Ent:Open N:New I:From CSV D:Delete Esc:Quit");
+    panel_.set_hint("Ent:Open N:New I:CSV D:Delete T:Trash B:Backups Esc:Quit");
 }
 
 int DbApp::col_px(const Field &field, int width_chars) const

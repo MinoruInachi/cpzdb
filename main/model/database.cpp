@@ -960,6 +960,27 @@ bool Database::remove_record(int id)
     return true;
 }
 
+bool Database::restore_record(const Record &record, size_t position)
+{
+    if (record.id <= 0 || order_index(record.id) < order_.size()) return false;
+    Record r = record;
+    drop_unknown_values(r);
+    order_.insert(order_.begin() + static_cast<std::ptrdiff_t>(std::min(position, order_.size())), r.id);
+    next_record_id = std::max(next_record_id, r.id + 1);
+    // まだ保存していない削除なら取り消す (残すと、保存のときに書いた後で消してしまう)
+    removed_.erase(std::remove(removed_.begin(), removed_.end(), r.id), removed_.end());
+    trim_cache();
+    CacheEntry &e = cache_[r.id];
+    e.record = std::move(r);
+    e.used = ++tick_;
+    if (source_) {
+        e.dirty = true;
+        ++dirty_count_;
+    }
+    maybe_flush();
+    return true;
+}
+
 Database::CacheEntry &Database::touch_for_write(const Record &record)
 {
     CacheEntry *e = cached(record.id);

@@ -42,6 +42,7 @@
 #include "database.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -181,6 +182,11 @@ public:
     bool create(const std::string &path, Database &db, FileFormat format, std::string *error = nullptr);
     // 開いているファイルを別の形式で new_path に書き直し、元のファイルを消す
     bool convert(Database &db, FileFormat format, const std::string &new_path, std::string *error = nullptr);
+    // save() がファイルに書き始める前に呼ぶ (一括変更の途中の書き出しも含む)。この時点の
+    // ファイルは前に保存した状態のまま。控えを取るのに使う。db を変えてはいけない。
+    std::function<void(const Database &db)> before_save;
+    // 保存すると中身が変わるか。表示中のビューを切り替えただけなら false。
+    bool has_changes(const Database &db) const;
     // 変更を書く。JSON 形式なら全体、インデックス付き形式なら変わった分だけ。
     bool save(Database &db, std::string *error = nullptr);
     // ビューの結果 ids を保存しておく (インデックス付き形式で、件数が多く、未保存の変更がないときだけ)。

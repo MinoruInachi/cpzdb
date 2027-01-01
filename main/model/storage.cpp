@@ -836,6 +836,28 @@ bool DbStorage::convert(Database &db, FileFormat format, const std::string &new_
     return true;
 }
 
+// to_json() の結果が、表示中のビューの番号を除いて同じか
+static bool same_except_current_view(const std::string &a, const std::string &b)
+{
+    // 文字列の中の引用符は \" になるので、この並びはキーとしてしか現れない
+    const std::string key = "\"current_view\":";
+    const size_t pa = a.find(key), pb = b.find(key);
+    if (pa == std::string::npos || pa != pb) return a == b;
+    const size_t ea = a.find_first_of(",}\n", pa), eb = b.find_first_of(",}\n", pb);
+    if (ea == std::string::npos || eb == std::string::npos) return a == b;
+    return a.compare(0, pa, b, 0, pb) == 0 && a.compare(ea, std::string::npos, b, eb, std::string::npos) == 0;
+}
+
+bool DbStorage::has_changes(const Database &db) const
+{
+    if (!is_open()) return false;
+    if (format_ == FileFormat::Json) { // 変わったレコードを覚えていないので、ファイルと比べる
+        std::string saved;
+        return !read_file(path_, saved) || !same_except_current_view(saved, db.to_json());
+    }
+    return db.has_unsaved_records() || !same_except_current_view(schema_, db.to_json(false));
+}
+
 bool DbStorage::save(Database &db, std::string *error)
 {
     stats_ = SaveStats();
@@ -844,6 +866,7 @@ bool DbStorage::save(Database &db, std::string *error)
         return false;
     }
     const Database::NoCancelScope no_cancel(db); // 保存 (コンパクションを含む) は途中でやめない
+    if (before_save) before_save(db);
     if (format_ == FileFormat::Json) {
         if (!db.save(path_, error)) return false;
         stats_.schema_written = true;

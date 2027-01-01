@@ -242,6 +242,9 @@ public:
     const Record *record_by_id(int id) const;
     int duplicate_record(int id); // 新しいレコード id、失敗時 0
     bool remove_record(int id);
+    // 消したレコードを元の id のまま、並びの position 番目に戻す。同じ id があれば false。
+    bool restore_record(const Record &record, size_t position);
+    size_t record_position(int id) const { return order_index(id); } // 並びの何番目か (なければ件数)
     std::string value(const Record &record, int field_id) const;
     void set_raw(const Record &record, int field_id, const std::string &value);
     // 全レコード (または ids の順に) を 1 件ずつ fn に渡す。キャッシュは使うが増やさない。

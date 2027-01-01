@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: MIT
 // データモデルの単体テスト (LVGL 不要)。tests/run_tests.sh で実行する。
+#include "backup.hpp"
 #include "database.hpp"
 #include "filter.hpp"
 #include "json.hpp"
 #include "storage.hpp"
+#include "trash.hpp"
+#include "undo.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace cpzdb;
@@ -1134,6 +1138,509 @@ static void test_cancel()
     std::remove(path.c_str());
 }
 
+// レコードの並び (id) と全部の値
+static std::string record_dump(const Database &db)
+{
+    std::string out;
+    db.for_each_record([&](const Record &r) {
+        out += std::to_string(r.id) + "{";
+        for (const auto &kv : r.values) out += std::to_string(kv.first) + "=" + kv.second + ";";
+        out += "}\n";
+        return true;
+    });
+    return out;
+}
+
+static void test_undo()
+{
+    using Action = UndoHistory::Action;
+    Database db = make_sample_database();
+    const std::string original = record_dump(db);
+    const int title = db.field_by_name("Title")->id, price = db.field_by_name("Price")->id;
+    const std::vector<int> ids = db.record_ids();
+    UndoHistory h;
+    UndoHistory::Step u;
+    CHECK(!h.undo(db, u));
+    auto change = [&](int id, int field, const std::string &v) {
+        h.note_change(db, id, field, v);
+        db.set_raw(*db.record_by_id(id), field, v);
+    };
+    auto remove = [&](int id) {
+        h.note_delete(db, id);
+        CHECK(db.remove_record(id));
+    };
+    auto drop_blank = [&](int id) {
+        h.note_drop_blank(db, id);
+        CHECK(db.remove_record(id));
+    };
+
+    // 1 回ずつ、新しいものから戻る。削除したレコードは元の id・元の位置に戻る
+    change(ids[1], title, "Changed");
+    change(ids[1], title, "Changed"); // 変わらない変更は数えない
+    CHECK_EQ(h.size(), size_t(1));
+    const std::string after_change = record_dump(db);
+    remove(ids[1]);
+    const std::string after_delete = record_dump(db);
+    const int copy = db.duplicate_record(ids[2]);
+    h.note_added(copy, true);
+    CHECK(h.undo(db, u));
+    CHECK(u.action == Action::Duplicate && u.record_id == copy);
+    CHECK_EQ(record_dump(db), after_delete);
+    CHECK(h.undo(db, u));
+    CHECK(u.action == Action::Delete && u.record_id == ids[1]);
+    CHECK_EQ(record_dump(db), after_change);
+    CHECK(db.record_ids() == ids);
+    CHECK(h.undo(db, u));
+    CHECK(u.action == Action::Change && u.record_id == ids[1] && u.field_id == title);
+    CHECK_EQ(record_dump(db), original);
+    CHECK(!h.undo(db, u));
+
+    // 新規入力: 項目を 1 つずつ戻し、最後に追加を取り消す
+    const int added = db.add_record().id;
+    h.note_added(added);
+    change(added, title, "New");
+    change(added, price, "100");
+    CHECK(h.undo(db, u));
+    CHECK_EQ(db.value(*db.record_by_id(added), price), std::string());
+    CHECK_EQ(db.value(*db.record_by_id(added), title), std::string("New"));
+    CHECK(h.undo(db, u));
+    CHECK(h.undo(db, u));
+    CHECK(u.action == Action::Add && u.record_id == added);
+    CHECK_EQ(record_dump(db), original);
+
+    // 追加しただけで自動で消えたレコードは履歴に残らず、その前の操作が取り消せる
+    change(ids[0], title, "X");
+    const int blank = db.add_record().id;
+    h.note_added(blank);
+    drop_blank(blank);
+    CHECK_EQ(h.size(), size_t(1));
+    CHECK(h.undo(db, u));
+    CHECK(u.action == Action::Change && u.record_id == ids[0]);
+    CHECK_EQ(record_dump(db), original);
+
+    // 値を消して空になり自動で消えたレコードは、1 回で最後の値ごと戻る
+    const int one = db.add_record().id;
+    h.note_added(one);
+    change(one, title, "Only");
+    const std::string with_one = record_dump(db);
+    change(one, title, "");
+    drop_blank(one);
+    CHECK(h.undo(db, u));
+    CHECK(u.action == Action::Change && u.record_id == one && u.field_id == title);
+    CHECK_EQ(record_dump(db), with_one);
+    h.clear();
+    CHECK(!h.undo(db, u));
+    CHECK(db.remove_record(one));
+
+    // 件数と大きさの上限。古いものから捨てるが、最後の 1 件は残す
+    h.max_entries = 3;
+    for (int i = 0; i < 5; ++i) change(ids[0], price, std::to_string(i));
+    CHECK_EQ(h.size(), size_t(3));
+    while (h.undo(db, u)) {}
+    CHECK_EQ(db.value(*db.record_by_id(ids[0]), price), std::string("1"));
+    h.max_bytes = 1000;
+    change(ids[0], title, std::string(5000, 'a'));
+    change(ids[0], title, std::string(5000, 'b'));
+    CHECK_EQ(h.size(), size_t(1));
+    CHECK(h.undo(db, u));
+    CHECK_EQ(db.value(*db.record_by_id(ids[0]), title), std::string(5000, 'a'));
+
+    // やり直し
+    {
+        Database d = make_sample_database();
+        UndoHistory hist;
+        auto edit = [&](int id, const std::string &v) {
+            hist.note_change(d, id, title, v);
+            d.set_raw(*d.record_by_id(id), title, v);
+        };
+        CHECK(!hist.redo(d, u));
+        edit(ids[0], "A");
+        const int dup = d.duplicate_record(ids[0]);
+        hist.note_added(dup, true);
+        hist.note_delete(d, ids[3]);
+        CHECK(d.remove_record(ids[3]));
+        const std::string last = record_dump(d);
+        for (int i = 0; i < 3; ++i) CHECK(hist.undo(d, u));
+        CHECK_EQ(record_dump(d), original);
+        hist.note_change(d, ids[0], title, d.value(*d.record_by_id(ids[0]), title)); // 変わらない変更では捨てない
+        CHECK_EQ(hist.redo_size(), size_t(3));
+        CHECK(hist.redo(d, u));
+        CHECK(u.action == Action::Change && u.record_id == ids[0] && u.field_id == title);
+        CHECK(hist.redo(d, u));
+        CHECK(u.action == Action::Duplicate && u.record_id == dup);
+        CHECK(hist.redo(d, u));
+        CHECK(u.action == Action::Delete && u.record_id == ids[3]);
+        CHECK_EQ(record_dump(d), last);
+        CHECK(!hist.redo(d, u));
+        // 新しい操作をしたら、取り消した分は捨てる
+        CHECK(hist.undo(d, u));
+        edit(ids[1], "B");
+        CHECK(!hist.redo(d, u));
+        for (int i = 0; i < 3; ++i) CHECK(hist.undo(d, u));
+        CHECK_EQ(record_dump(d), original);
+
+        // 新規レコードの入力を取り消して空になり、自動で消えても、追加からやり直せる
+        const int fresh = d.add_record().id;
+        hist.note_added(fresh);
+        edit(fresh, "Typed");
+        const std::string typed = record_dump(d);
+        CHECK(hist.undo(d, u));
+        hist.note_drop_blank(d, fresh);
+        CHECK(d.remove_record(fresh));
+        CHECK_EQ(record_dump(d), original);
+        CHECK(hist.redo(d, u));
+        CHECK(u.action == Action::Add && u.record_id == fresh);
+        CHECK(hist.redo(d, u));
+        CHECK(u.action == Action::Change);
+        CHECK_EQ(record_dump(d), typed);
+
+        // 値を消して空になり自動で消えたものは、1 回で戻り、1 回のやり直しでまた消える
+        edit(fresh, "");
+        hist.note_drop_blank(d, fresh);
+        CHECK(d.remove_record(fresh));
+        for (int i = 0; i < 2; ++i) {
+            CHECK(hist.undo(d, u));
+            CHECK_EQ(record_dump(d), typed);
+            CHECK(hist.redo(d, u));
+            CHECK(u.action == Action::Change && u.record_id == fresh);
+            CHECK_EQ(record_dump(d), original);
+            CHECK(!hist.redo(d, u));
+        }
+        CHECK(hist.undo(d, u));
+        hist.clear();
+        CHECK(!hist.undo(d, u));
+        CHECK(!hist.redo(d, u));
+    }
+
+    // 戻すときに同じ id があれば何もしない
+    CHECK(!db.restore_record(*db.record_by_id(ids[0]), 0));
+
+    // 保存する前に削除を取り消したら、保存ではそのレコードを書くだけで、消したり全体を書き直したりしない
+    {
+        std::string err;
+        const std::string path = temp_path();
+        Database d = make_sample_database();
+        DbStorage st;
+        CHECK(st.create(path, d, FileFormat::Indexed, &err));
+        UndoHistory hist;
+        const int id = d.record_ids()[3];
+        hist.note_delete(d, id);
+        CHECK(d.remove_record(id));
+        CHECK(hist.undo(d, u));
+        CHECK(st.save(d, &err));
+        CHECK_EQ(st.last_save().records_written, 1);
+        CHECK_EQ(st.last_save().records_removed, 0);
+        CHECK(!st.last_save().compacted);
+        st.close();
+        DbStorage again;
+        Database back;
+        CHECK(again.open(path, back, &err));
+        CHECK_EQ(record_dump(back), original);
+        again.close();
+        std::remove(path.c_str());
+    }
+}
+
+static void test_undo_random()
+{
+    // でたらめな操作・取り消し・やり直しを、保存と開き直しを挟みながら行い、毎回正しい状態になること
+    for (const FileFormat format : {FileFormat::Indexed, FileFormat::Json}) {
+        for (unsigned seed = 1; seed <= 20; ++seed) {
+            std::string err;
+            const std::string path = temp_path();
+            Database db = make_sample_database();
+            db.cache_limit = 8; // キャッシュから追い出されたレコードも扱う
+            const std::vector<int> fields = {db.fields[0].id, db.fields[1].id};
+            for (int i = 0; i < 30; ++i) db.set_raw(db.add_record(), fields[0], "r" + std::to_string(i));
+            auto st = std::make_unique<DbStorage>();
+            CHECK(st->create(path, db, format, &err));
+            unsigned x = seed * 2654435761u;
+            auto rnd = [&](size_t n) {
+                x = x * 1664525u + 1013904223u;
+                return static_cast<size_t>(x >> 8) % n;
+            };
+            UndoHistory h;
+            UndoHistory::Step u;
+            std::vector<std::string> states = {record_dump(db)}; // 履歴の各時点の状態
+            size_t now = 0;                                      // 今の時点
+            auto move = [&](bool redo) {
+                const bool can = redo ? now + 1 < states.size() : now > 0;
+                CHECK_EQ(redo ? h.redo(db, u) : h.undo(db, u), can);
+                if (can) now += redo ? 1 : static_cast<size_t>(-1);
+                CHECK_EQ(record_dump(db), states[now]);
+            };
+            auto maybe_save = [&] {
+                if (rnd(2) == 0) CHECK(st->save(db, &err));
+                if (rnd(8) == 0) { // 開き直す (履歴は id で覚えているので続けて使える)
+                    CHECK(st->save(db, &err));
+                    st = std::make_unique<DbStorage>();
+                    Database fresh;
+                    fresh.cache_limit = 8;
+                    CHECK(st->open(path, fresh, &err));
+                    CHECK_EQ(record_dump(fresh), record_dump(db));
+                    db = std::move(fresh);
+                }
+            };
+            for (int step = 0; step < 60; ++step) {
+                const int id = db.record_ids()[rnd(db.record_count())];
+                switch (rnd(4)) {
+                case 0: h.note_added(db.add_record().id); break;
+                case 1: h.note_added(db.duplicate_record(id), true); break;
+                case 2:
+                    h.note_delete(db, id);
+                    CHECK(db.remove_record(id));
+                    break;
+                default: {
+                    const int f = fields[rnd(2)];
+                    const std::string v = rnd(4) ? "v" + std::to_string(rnd(1000)) : "";
+                    h.note_change(db, id, f, v);
+                    db.set_raw(*db.record_by_id(id), f, v);
+                }
+                }
+                const std::string after = record_dump(db);
+                if (after != states[now]) { // 変わらない変更は履歴に残らない
+                    states.resize(now + 1);
+                    states.push_back(after);
+                    ++now;
+                }
+                maybe_save();
+                while (rnd(3) == 0) { // 途中でも取り消し・やり直しをする
+                    move(rnd(2) == 0);
+                    maybe_save();
+                }
+            }
+            for (const bool redo : {false, true, false}) { // 全部取り消し、全部やり直し、また全部取り消す
+                while (redo ? now + 1 < states.size() : now > 0) {
+                    move(redo);
+                    maybe_save();
+                }
+                move(redo); // これ以上はない
+            }
+            CHECK(st->save(db, &err));
+            DbStorage again;
+            Database back;
+            CHECK(again.open(path, back, &err));
+            CHECK_EQ(record_dump(back), record_dump(db));
+            again.close();
+            st->close();
+            std::remove(path.c_str());
+        }
+    }
+}
+
+static void test_trash()
+{
+    char tmpl[] = "/tmp/cpzdb_trash_XXXXXX";
+    CHECK(mkdtemp(tmpl) != nullptr);
+    const std::string dir = tmpl, trash = dir + "/.trash";
+    auto put = [&](const std::string &name, const std::string &text) { CHECK(write_file_atomic(dir + "/" + name, text)); };
+    auto get = [&](const std::string &name) {
+        std::string text;
+        return read_file(dir + "/" + name, text) ? text : std::string("<none>");
+    };
+    std::string err, restored;
+    CHECK(list_trash(dir).empty());
+
+    // 同じ名前を続けて削除しても、どちらも残る。新しいものが先
+    put("本.cdx", "one");
+    CHECK(move_to_trash(dir, "本.cdx", &err));
+    CHECK_EQ(get("本.cdx"), std::string("<none>"));
+    put("本.cdx", "second");
+    CHECK(move_to_trash(dir, "本.cdx", &err));
+    std::vector<StampedFile> files = list_trash(dir);
+    CHECK_EQ(files.size(), size_t(2));
+    CHECK(files[0].name == "本.cdx" && files[0].size == 6 && files[1].size == 3);
+    CHECK_EQ(files[0].time.size(), std::string("2027-01-01 12:34").size());
+
+    // 復元は上書きしない。拡張子が違っても同じ名前とみなす
+    put("本.cdb", "json");
+    CHECK(restore_from_trash(dir, files[0].id, restored, &err));
+    CHECK_EQ(restored, std::string("本_2.cdx"));
+    CHECK(restore_from_trash(dir, files[1].id, restored, &err));
+    CHECK_EQ(restored, std::string("本_3.cdx"));
+    CHECK_EQ(get("本.cdb"), std::string("json"));
+    CHECK_EQ(get("本_2.cdx"), std::string("second"));
+    CHECK_EQ(get("本_3.cdx"), std::string("one"));
+    CHECK(list_trash(dir).empty());
+    CHECK(!restore_from_trash(dir, files[0].id, restored, &err)); // もうない
+    CHECK(!err.empty());
+
+    // 完全な削除は選んだものだけ。ごみ箱にある知らないファイルは見せず、触らない
+    CHECK(move_to_trash(dir, "本.cdb", &err));
+    CHECK(move_to_trash(dir, "本_2.cdx", &err));
+    put(".trash/memo.txt", "keep");
+    put(".trash/Books.cdx", "keep");
+    put(".trash/20270101-123456_memo.txt", "keep");
+    files = list_trash(dir);
+    CHECK_EQ(files.size(), size_t(2));
+    for (const auto &f : files)
+        if (f.name == "本.cdb") CHECK(delete_from_trash(dir, f.id, &err));
+    files = list_trash(dir);
+    CHECK(files.size() == 1 && files[0].name == "本_2.cdx");
+    CHECK(!delete_from_trash(dir, "memo.txt", &err));
+    CHECK(!delete_from_trash(dir, "20270101-123456_memo.txt", &err));
+    CHECK(!delete_from_trash(dir, "20270101-123456_../../本_3.cdx", &err));
+    CHECK(!restore_from_trash(dir, "Books.cdx", restored, &err));
+    CHECK(delete_from_trash(dir, files[0].id, &err));
+
+    // データベース以外や、置き場の外のファイルは移さない
+    put("list.csv", "a");
+    CHECK(!move_to_trash(dir, "list.csv", &err));
+    CHECK(!move_to_trash(dir, "../x.cdx", &err));
+    CHECK(!move_to_trash(dir, "none.cdx", &err));
+    CHECK_EQ(get("list.csv"), std::string("a"));
+
+    // 開いているファイルを移してから閉じても、中身は全部残る
+    {
+        Database db = make_sample_database();
+        DbStorage st;
+        CHECK(st.create(dir + "/Open.cdx", db, FileFormat::Indexed, &err));
+        db.set_raw(*db.record_by_id(db.record_ids()[0]), db.fields[0].id, "Edited");
+        CHECK(st.save(db, &err));
+        const std::string dump = record_dump(db);
+        CHECK(move_to_trash(dir, "Open.cdx", &err));
+        st.close();
+        CHECK_EQ(get("Open.cdx"), std::string("<none>"));
+        files = list_trash(dir);
+        CHECK_EQ(files.size(), size_t(1));
+        CHECK(restore_from_trash(dir, files[0].id, restored, &err));
+        CHECK_EQ(restored, std::string("Open.cdx"));
+        DbStorage again;
+        Database back;
+        CHECK(again.open(dir + "/Open.cdx", back, &err));
+        CHECK_EQ(record_dump(back), dump);
+    }
+
+    // ごみ箱に移せなければ、元のファイルは残る
+    for (const char *name : {"memo.txt", "Books.cdx", "20270101-123456_memo.txt"}) std::remove((trash + "/" + name).c_str());
+    CHECK_EQ(rmdir(trash.c_str()), 0);
+    put(".trash", "a file, not a folder");
+    CHECK(!move_to_trash(dir, "Open.cdx", &err));
+    CHECK(get("Open.cdx") != "<none>");
+    for (const char *name : {".trash", "Open.cdx", "本_3.cdx", "list.csv"}) std::remove((dir + "/" + name).c_str());
+    CHECK_EQ(rmdir(dir.c_str()), 0);
+}
+
+static void test_backup()
+{
+    char tmpl[] = "/tmp/cpzdb_backup_XXXXXX";
+    CHECK(mkdtemp(tmpl) != nullptr);
+    const std::string dir = tmpl, store = dir + "/.backup/";
+    std::string err, restored, text;
+    auto put = [&](const std::string &path, const std::string &s) { CHECK(write_file_atomic(path, s)); };
+    std::string today = today_string();
+    today = today.substr(0, 4) + today.substr(5, 2) + today.substr(8, 2);
+
+    put(dir + "/Books.cdx", "v1");
+    CHECK(make_daily_backup(dir, "Books.cdx", &err) == BackupResult::Made);
+    put(dir + "/Books.cdx", "v2");
+    CHECK(make_daily_backup(dir, "Books.cdx", &err) == BackupResult::AlreadyMade); // 1 日 1 回
+    std::vector<StampedFile> files = list_backups(dir, "Books.cdx");
+    CHECK_EQ(files.size(), size_t(1));
+    CHECK(read_file(store + files[0].id, text) && text == "v1");
+
+    // 復元は新しいファイルにし、今のファイルも控えも変えない
+    CHECK(restore_backup(dir, files[0].id, restored, &err));
+    CHECK_EQ(restored, std::string("Books_2.cdx"));
+    CHECK(read_file(dir + "/Books_2.cdx", text) && text == "v1");
+    CHECK(read_file(dir + "/Books.cdx", text) && text == "v2");
+    CHECK_EQ(list_backups(dir).size(), size_t(1));
+    CHECK(delete_backup(dir, files[0].id, &err));
+
+    // 5 世代を残して古いものから消す。別のデータベースや、知らないファイルは消さない
+    for (int d = 1; d <= 6; ++d) put(store + "2020010" + std::to_string(d) + "-120000_Books." + (d % 2 ? "cdx" : "cdb"), "x");
+    put(store + "20200101-120000_Books_2.cdx", "other");
+    put(store + "memo.txt", "keep");
+    put(store + "20200101-120000_Books.cdx.tmp", "partial");
+    CHECK(make_daily_backup(dir, "Books.cdx", &err) == BackupResult::Made);
+    files = list_backups(dir, "Books.cdb"); // 拡張子は問わない
+    CHECK_EQ(files.size(), size_t(5));
+    CHECK_EQ(files[0].id.substr(0, 8), today);
+    CHECK_EQ(files[4].id.substr(0, 8), std::string("20200103"));
+    CHECK_EQ(list_backups(dir).size(), size_t(6));
+    CHECK(read_file(store + "memo.txt", text));
+    CHECK(!read_file(store + "20200101-120000_Books.cdx.tmp", text)); // 書きかけは片付ける
+    CHECK(!delete_backup(dir, "memo.txt", &err));
+
+    // 時計が戻っていても (控えの日付が未来でも)、今取った控えは消さない
+    for (const auto &f : files) CHECK(delete_backup(dir, f.id, &err));
+    for (int d = 1; d <= 5; ++d) put(store + "2999010" + std::to_string(d) + "-120000_Books.cdx", "x");
+    CHECK(make_daily_backup(dir, "Books.cdx", &err) == BackupResult::Made);
+    files = list_backups(dir, "Books.cdx");
+    CHECK_EQ(files.size(), size_t(5));
+    CHECK_EQ(files[4].id.substr(0, 8), today);
+    for (const auto &f : list_backups(dir)) CHECK(delete_backup(dir, f.id, &err));
+
+    // 大きすぎるファイルと、取れなかったとき
+    BackupOptions small;
+    small.max_bytes = 1;
+    CHECK(make_daily_backup(dir, "Books.cdx", &err, small) == BackupResult::TooLarge);
+    err.clear();
+    CHECK(make_daily_backup(dir, "none.cdx", &err) == BackupResult::Failed);
+    CHECK(!err.empty());
+    CHECK(list_backups(dir).empty());
+    std::remove((store + "memo.txt").c_str());
+    CHECK_EQ(rmdir(store.c_str()), 0);
+    put(dir + "/.backup", "a file, not a folder");
+    CHECK(make_daily_backup(dir, "Books.cdx", &err) == BackupResult::Failed);
+    CHECK(read_file(dir + "/Books.cdx", text) && text == "v2");
+    for (const char *name : {".backup", "Books.cdx", "Books_2.cdx"}) std::remove((dir + "/" + name).c_str());
+    CHECK_EQ(rmdir(dir.c_str()), 0);
+}
+
+static void test_backup_hook()
+{
+    for (const FileFormat format : {FileFormat::Indexed, FileFormat::Json}) {
+        char tmpl[] = "/tmp/cpzdb_backup_XXXXXX";
+        CHECK(mkdtemp(tmpl) != nullptr);
+        const std::string dir = tmpl, name = std::string("Db") + file_format_extension(format);
+        std::string err, restored;
+        Database db = make_sample_database();
+        DbStorage st;
+        CHECK(st.create(dir + "/" + name, db, format, &err));
+        const std::string original = record_dump(db);
+        int calls = 0;
+        st.before_save = [&](const Database &d) {
+            ++calls;
+            if (st.has_changes(d)) make_daily_backup(dir, name, &err);
+        };
+        // 変わっていない、またはビューを切り替えただけなら控えは要らない
+        CHECK(!st.has_changes(db));
+        db.current_view = 1;
+        CHECK(!st.has_changes(db));
+        CHECK(st.save(db, &err));
+        CHECK_EQ(calls, 1);
+        CHECK(list_backups(dir).empty());
+        View v = db.views[0];
+        db.views[0].filter = "NOT [Read]"; // ビューの設定は中身の変更
+        CHECK(st.has_changes(db));
+        db.views[0] = v;
+        CHECK(!st.has_changes(db));
+
+        // 大量の変更は途中で書き出される。その前に控えを取る
+        const int field = db.fields[0].id;
+        for (int i = 0; i < 6000; ++i) db.set_raw(db.add_record(), field, "n" + std::to_string(i));
+        if (format == FileFormat::Indexed) CHECK(calls > 1);
+        CHECK(st.save(db, &err));
+        const std::vector<StampedFile> files = list_backups(dir, name);
+        CHECK_EQ(files.size(), size_t(1));
+        CHECK(restore_backup(dir, files[0].id, restored, &err));
+        {
+            DbStorage other;
+            Database back;
+            CHECK(other.open(dir + "/" + restored, back, &err));
+            CHECK_EQ(record_dump(back), original);
+        }
+        CHECK_EQ(db.record_count(), size_t(6008));
+        st.close();
+        CHECK(delete_backup(dir, files[0].id, &err));
+        std::remove((dir + "/" + restored).c_str());
+        std::remove((dir + "/" + name).c_str());
+        CHECK_EQ(rmdir((dir + "/.backup").c_str()), 0);
+        CHECK_EQ(rmdir(dir.c_str()), 0);
+    }
+}
+
 int main()
 {
     test_normalize();
@@ -1154,6 +1661,11 @@ int main()
     test_view_cache_date();
     test_csv_stream();
     test_cancel();
+    test_undo();
+    test_undo_random();
+    test_trash();
+    test_backup();
+    test_backup_hook();
     test_storage_json_compat();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
