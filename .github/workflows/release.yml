@@ -31,7 +31,7 @@ env:
   # cpzdb needs the fcitx5 IME support in cp0_lvgl, which is on this branch of
   # the launcher fork. Pinned so a release always builds against the same SDK.
   LAUNCHER_REPO: MinoruInachi/launcher
-  LAUNCHER_REF: 034424337bb2ffc9b111335b60dd4f4692d90534  # feature/jpinput
+  LAUNCHER_REF: 4bfa1ce1958bf5f7ad88670f2cd8c3260310b0d9  # feature/jpinput
 
 jobs:
   build:
