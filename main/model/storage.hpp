@@ -185,7 +185,10 @@ public:
     bool save(Database &db, std::string *error = nullptr);
     // ビューの結果 ids を保存しておく (インデックス付き形式で、件数が多く、未保存の変更がないときだけ)。
     // 次に開いたとき、レコードが変わっていなければ view_record_ids() が全件を読まずにこれを返す。
-    bool save_view(Database &db, const View &view, const std::vector<int> &ids, std::string *error = nullptr);
+    // key は ids を計算する直前の db.view_cache_key(view)。今の鍵と違えば (計算した後に日付が
+    // 変わった、ビューの設定を変えたなど) ids は古いので保存しない。
+    bool save_view(Database &db, const View &view, const std::string &key, const std::vector<int> &ids,
+                   std::string *error = nullptr);
     void close();
 
     bool is_open() const { return !path_.empty(); }

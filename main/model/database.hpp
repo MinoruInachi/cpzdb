@@ -212,6 +212,9 @@ public:
     const Field *field_by_name(const std::string &name) const; // 大小無視
     Field &add_field(const std::string &name, FieldType type);
     void remove_field(int id); // 全レコード・ビューからも削除
+    // 名前を変え、ビューの抽出条件とクリップの [旧名] も書き換える。
+    // 名前が使えるか (空・[ ]・重複) は呼び出し側で確かめておく。
+    bool rename_field(int id, const std::string &name);
     bool move_field(int id, int delta);
 
     // フォーム (自由配置)
@@ -292,7 +295,8 @@ public:
     bool has_unsaved_records() const { return dirty_count_ != 0 || !removed_.empty(); }
     // 読み出し元から読んだレコードの累計 (テスト・計測用)
     uint64_t records_read() const { return records_read_; }
-    // ビューの結果を保存しておくときの鍵 (フィールド定義・抽出条件・並べ替えが同じなら同じ)
+    // ビューの結果を保存しておくときの鍵 (フィールド定義・抽出条件・並べ替えが同じなら同じ)。
+    // today などを使う抽出条件では、日付が変わると鍵も変わる。
     std::string view_cache_key(const View &view) const;
     size_t cache_limit = 512;
     size_t cached_records() const { return cache_.size(); }

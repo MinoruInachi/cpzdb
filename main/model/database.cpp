@@ -807,6 +807,20 @@ std::vector<int> Database::form_order() const
     return order;
 }
 
+bool Database::rename_field(int id, const std::string &name)
+{
+    Field *field = field_by_id(id);
+    if (!field) return false;
+    const std::string old = field->name;
+    field->name = name;
+    for (auto &v : views) v.filter = rename_field_in_filter(v.filter, old, name);
+    const std::string from = "[" + old + "]", to = "[" + name + "]";
+    for (auto &c : clips)
+        for (size_t pos = 0; (pos = c.text.find(from, pos)) != std::string::npos; pos += to.size())
+            c.text.replace(pos, from.size(), to);
+    return true;
+}
+
 void Database::remove_field(int id)
 {
     fields.erase(std::remove_if(fields.begin(), fields.end(), [&](const Field &f) { return f.id == id; }),
@@ -1219,6 +1233,16 @@ std::string Database::view_cache_key(const View &v) const
     }
     root.set("fields", jfields);
     root.set("filter", v.filter);
+    // today などは式が同じでも日によって結果が変わるので、解決した値も鍵に入れる
+    Filter filter;
+    if (filter.compile(*this, v.filter)) {
+        const std::vector<std::string> values = filter.resolved_values();
+        if (!values.empty()) {
+            Json resolved = Json::array();
+            for (const auto &value : values) resolved.push(value);
+            root.set("resolved", resolved);
+        }
+    }
     Json sort = Json::array();
     for (const auto &k : v.sort) {
         sort.push(k.field_id);

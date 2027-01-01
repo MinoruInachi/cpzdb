@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <string>
 #include <unistd.h>
@@ -237,6 +238,39 @@ static void test_records_and_fields()
     CHECK(db.move_field(first, 1));
     CHECK_EQ(db.fields[1].id, first);
     CHECK(!db.move_field(db.fields.back().id, 1));
+}
+
+static void test_rename_field()
+{
+    // 抽出条件の書き換え: 照合は大文字小文字・全角半角を区別せず、引用符の中や他の語は変えない
+    CHECK_EQ(rename_field_in_filter("[Due] <= today AND NOT [ due ]", "Due", "Deadline"),
+             std::string("[Deadline] <= today AND NOT [Deadline]"));
+    CHECK_EQ(rename_field_in_filter("［Ｄｕｅ］＝１　Due \"[Due]\" [Due2]", "Due", "期限"),
+             std::string("［期限］＝１　Due \"[Due]\" [Due2]"));
+    CHECK_EQ(rename_field_in_filter("[Due", "Due", "X"), std::string("[Due")); // 誤りのある式はそのまま
+    CHECK_EQ(rename_field_in_filter("", "Due", "X"), std::string());
+
+    // 名前を変えても、すべてのビューの結果とクリップの出力は変わらない
+    Database db = make_sample_database();
+    View extra = db.make_default_view("Extra");
+    extra.filter = "NOT [author] = Jack* AND [Read]";
+    db.views.push_back(extra);
+    std::vector<std::vector<int>> before;
+    for (const auto &v : db.views) before.push_back(db.view_record_ids(v));
+    CHECK(!before.back().empty() && before.back().size() < db.record_count());
+    const int first = db.record_ids()[0];
+    const std::string clip = db.render_clip(db.clips[0], *db.record_by_id(first));
+    for (const auto &f : db.fields) CHECK(db.rename_field(f.id, f.name + " 新"));
+    for (size_t i = 0; i < db.views.size(); ++i) {
+        std::string error;
+        CHECK(db.view_record_ids(db.views[i], &error) == before[i]);
+        CHECK_EQ(error, std::string());
+    }
+    CHECK_EQ(db.views.back().filter, std::string("NOT [Author 新] = Jack* AND [Read 新]"));
+    const std::string renamed_clip = db.render_clip(db.clips[0], *db.record_by_id(first));
+    CHECK(renamed_clip.find("Jack London. The Call of the Wild") == 0);
+    CHECK(clip.find("Jack London. The Call of the Wild") == 0);
+    CHECK(!db.rename_field(9999, "x"));
 }
 
 static void test_clip()
@@ -751,7 +785,7 @@ static void test_view_cache()
     View v = db.view();
     v.sort = {{name, true}};
     std::vector<int> ids = db.view_record_ids(v);
-    CHECK(st.save_view(db, v, ids, &err));
+    CHECK(st.save_view(db, v, db.view_cache_key(v), ids, &err));
     st.close();
 
     // 開き直すと全件を読まずに保存した結果を使う
@@ -779,7 +813,7 @@ static void test_view_cache()
         std::vector<int> fresh = back.view_record_ids(v);
         CHECK(back.records_read() > before);
         CHECK_EQ(fresh.front(), ids.back());
-        CHECK(other.save_view(back, v, fresh, &err));
+        CHECK(other.save_view(back, v, back.view_cache_key(v), fresh, &err));
         other.close();
         DbStorage again;
         Database third;
@@ -819,7 +853,7 @@ static void test_view_cache()
         CHECK(b.create(bpath, x, FileFormat::Indexed, &err));
         x.title = "changed";
         CHECK(!a.save(x, &err));
-        CHECK(!a.save_view(x, x.view(), x.record_ids()));
+        CHECK(!a.save_view(x, x.view(), x.view_cache_key(x.view()), x.record_ids()));
         CHECK(b.save(x, &err));
         std::remove(opath.c_str());
         std::remove(bpath.c_str());
@@ -832,9 +866,82 @@ static void test_view_cache()
     CHECK(sst.create(spath, small, FileFormat::Indexed, &err));
     View sv = small.view();
     sv.sort = {{small.fields[0].id, false}};
-    CHECK(!sst.save_view(small, sv, small.view_record_ids(sv)));
+    CHECK(!sst.save_view(small, sv, small.view_cache_key(sv), small.view_record_ids(sv)));
     sst.close();
     std::remove(spath.c_str());
+}
+
+// 現地時刻を UTC から hours 時間ずらす (日付が変わったことにするため)
+static void set_utc_offset(int hours)
+{
+    const std::string tz = "XXX" + std::to_string(-hours); // POSIX の TZ は符号が逆
+    setenv("TZ", tz.c_str(), 1);
+    tzset();
+}
+
+static void test_view_cache_date()
+{
+    const char *old = std::getenv("TZ");
+    const bool had_tz = old != nullptr;
+    const std::string old_tz = had_tz ? old : "";
+    // 現地時刻が正午台になるずれと、その 24 時間後 (実行中に日付をまたがないように正午を使う)
+    const std::time_t now = std::time(nullptr);
+    std::tm utc{};
+    gmtime_r(&now, &utc);
+    const int noon = 12 - utc.tm_hour;
+    const int day1 = noon > 0 ? noon - 24 : noon, day2 = day1 + 24;
+
+    std::string err;
+    const std::string path = temp_path();
+    set_utc_offset(day1);
+    const std::string first_day = today_string();
+    Database db = make_empty_database("Dates");
+    const int due = db.add_field("Due", FieldType::Date).id;
+    Field date;
+    date.type = FieldType::Date;
+    std::string today, tomorrow;
+    CHECK(normalize_value(date, "today", today));
+    CHECK(normalize_value(date, "+1", tomorrow));
+    const size_t n = 2500, half = n / 2;
+    for (size_t i = 0; i < n; ++i) db.set_raw(db.add_record(), due, i % 2 ? today : tomorrow);
+    DbStorage st;
+    CHECK(st.create(path, db, FileFormat::Indexed, &err));
+    View v = db.view();
+    v.filter = "[Due] <= today";
+    View fixed = v;
+    fixed.filter = "[Due] <= " + today;
+    const std::string key = db.view_cache_key(v), fixed_key = db.view_cache_key(fixed);
+    const std::vector<int> ids = db.view_record_ids(v);
+    CHECK_EQ(ids.size(), half);
+    CHECK(st.save_view(db, v, key, ids, &err));
+    st.close();
+
+    { // 同じ日なら保存した結果を使う
+        DbStorage other;
+        Database back;
+        CHECK(other.open(path, back, &err));
+        CHECK(back.view_record_ids(v) == ids);
+        CHECK_EQ(back.records_read(), uint64_t(0));
+    }
+    set_utc_offset(day2);
+    CHECK(today_string() != first_day);
+    { // 翌日は計算し直す
+        DbStorage other;
+        Database back;
+        CHECK(other.open(path, back, &err));
+        const std::vector<int> fresh = back.view_record_ids(v);
+        CHECK_EQ(fresh.size(), n);
+        CHECK(back.records_read() > 0);
+        // 前の日に計算した結果は、日付が変わった後には保存しない
+        CHECK(!other.save_view(back, v, key, ids, &err));
+        CHECK(other.save_view(back, v, back.view_cache_key(v), fresh, &err));
+        // 日付を直接書いた条件は日が変わっても同じ鍵
+        CHECK_EQ(back.view_cache_key(fixed), fixed_key);
+    }
+    std::remove(path.c_str());
+    if (had_tz) setenv("TZ", old_tz.c_str(), 1);
+    else unsetenv("TZ");
+    tzset();
 }
 
 static void test_csv_stream()
@@ -1035,6 +1142,7 @@ int main()
     test_filters();
     test_sort_and_views();
     test_records_and_fields();
+    test_rename_field();
     test_form();
     test_clip();
     test_save_load();
@@ -1043,6 +1151,7 @@ int main()
     test_storage();
     test_storage_large();
     test_view_cache();
+    test_view_cache_date();
     test_csv_stream();
     test_cancel();
     test_storage_json_compat();

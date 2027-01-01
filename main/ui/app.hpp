@@ -164,6 +164,7 @@ private:
     Mode clips_return_ = Mode::List;
 
     std::vector<int> ids_;  // 現在のビューのレコード id
+    std::string ids_key_;   // ids_ を計算したときの view_cache_key()
     std::string filter_error_;
     int list_sel_ = 0;
     int hscroll_ = 0;       // 一覧の先頭列

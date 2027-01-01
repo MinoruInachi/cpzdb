@@ -31,6 +31,8 @@ struct Token
     Tok type = Tok::End;
     std::string text;
     Node::Op op = Node::Op::Eq;
+    size_t pos = 0; // Field のとき、式の中の [ ] の内側の位置と長さ
+    size_t len = 0;
 };
 
 // IME をオンにしたまま打った全角の記号・空白も、対応する半角の記号として扱う。
@@ -101,7 +103,9 @@ bool tokenize(const std::string &s, std::vector<Token> &out, std::string &error)
                 return false;
             }
             t.type = Tok::Field;
-            t.text = trim(s.substr(i + len, j - i - len));
+            t.pos = i + len;
+            t.len = j - t.pos;
+            t.text = trim(s.substr(t.pos, t.len));
             i = j + n;
         } else if (sym == "\"") {
             size_t j = i + len, n = 1;
@@ -338,6 +342,13 @@ bool eval_compare(const Node &n, const Field &field, const std::string &raw)
     return n.op == Node::Op::Ne;
 }
 
+void collect_resolved(const Node &n, std::vector<std::string> &out)
+{
+    if (n.left) collect_resolved(*n.left, out);
+    if (n.right) collect_resolved(*n.right, out);
+    if (n.value_normalized) out.push_back(n.value);
+}
+
 bool eval(const Node &n, const Database &db, const Record &record)
 {
     switch (n.kind) {
@@ -384,6 +395,26 @@ bool Filter::compile(const Database &db, const std::string &expression, std::str
 bool Filter::matches(const Database &db, const Record &record) const
 {
     return !root_ || eval(*root_, db, record);
+}
+
+std::vector<std::string> Filter::resolved_values() const
+{
+    std::vector<std::string> out;
+    if (root_) collect_resolved(*root_, out);
+    return out;
+}
+
+std::string rename_field_in_filter(const std::string &expression, const std::string &old_name,
+                                   const std::string &new_name)
+{
+    std::vector<Token> tokens;
+    std::string err;
+    if (!tokenize(expression, tokens, err)) return expression;
+    std::string out = expression;
+    // 位置がずれないよう後ろから置き換える
+    for (auto it = tokens.rbegin(); it != tokens.rend(); ++it)
+        if (it->type == Tok::Field && equals_ci(it->text, trim(old_name))) out.replace(it->pos, it->len, new_name);
+    return out;
 }
 
 } // namespace cpzdb

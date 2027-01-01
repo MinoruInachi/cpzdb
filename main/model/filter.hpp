@@ -19,6 +19,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace cpzdb {
 
@@ -34,11 +35,19 @@ public:
     bool compile(const Database &db, const std::string &expression, std::string *error = nullptr);
     bool matches(const Database &db, const Record &record) const;
     bool empty() const { return !root_; }
+    // 型に合わせて解決した比較値 (式に出てくる順)。today や +7、年を省いた日付は、
+    // 式が同じでもコンパイルした日によって値が変わる。
+    std::vector<std::string> resolved_values() const;
 
     struct Node;
 
 private:
     std::unique_ptr<Node> root_;
 };
+
+// 条件式の [old_name] を [new_name] に書き換える (フィールド名の変更用)。照合はコンパイル時と同じく
+// 大文字小文字・全角半角を区別しない。引用符の中や他の語は変えない。字句の誤りがある式はそのまま返す。
+std::string rename_field_in_filter(const std::string &expression, const std::string &old_name,
+                                   const std::string &new_name);
 
 } // namespace cpzdb

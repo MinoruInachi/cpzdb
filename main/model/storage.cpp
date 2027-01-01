@@ -853,13 +853,14 @@ bool DbStorage::save(Database &db, std::string *error)
     return save_indexed(db, error);
 }
 
-bool DbStorage::save_view(Database &db, const View &view, const std::vector<int> &ids, std::string *error)
+bool DbStorage::save_view(Database &db, const View &view, const std::string &key, const std::vector<int> &ids,
+                          std::string *error)
 {
     if (db.source() != file_.get()) return false;
     // 小さいデータベースはすぐ計算できるので保存しない。抽出も並べ替えもないビューは並び順そのもの。
     if (!file_ || db.has_unsaved_records() || db.record_count() < kViewCacheMinRecords) return false;
     if (trim(view.filter).empty() && view.sort.empty()) return false;
-    const std::string key = db.view_cache_key(view);
+    if (key != db.view_cache_key(view)) return false;
     std::vector<int> stored;
     if (file_->cached_view(key, stored) && stored == ids) return true;
     if (!file_->put_view(key, ids, error) || !file_->sync(error)) return false;

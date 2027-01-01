@@ -400,7 +400,7 @@ void DbApp::remember_view()
 {
     // 大きなデータベースで並べ替え・抽出したビューは、結果を保存して次に開くときに使う
     store_.save(db_);
-    if (filter_error_.empty() && !view_incomplete_) store_.save_view(db_, db_.view(), ids_);
+    if (filter_error_.empty() && !view_incomplete_) store_.save_view(db_, db_.view(), ids_key_, ids_);
 }
 
 void DbApp::poll_keys(bool cancellable)
@@ -677,6 +677,7 @@ void DbApp::refresh_ids(int keep_record_id)
 {
     if (!keep_record_id) keep_record_id = current_record_id();
     db_.ensure_view();
+    ids_key_ = db_.view_cache_key(db_.view());
     ids_ = db_.view_record_ids(db_.view(), &filter_error_);
     view_incomplete_ = db_.cancelled();
     if (view_incomplete_) {
@@ -1267,15 +1268,7 @@ void DbApp::edit_field_prop(int prop)
                 error = "A field with that name exists";
                 return false;
             }
-            Field *f = db_.field_by_id(id);
-            const std::string old = f->name;
-            f->name = name;
-            // クリップの [旧名] を新しい名前に置き換える
-            for (auto &c : db_.clips) {
-                std::string from = "[" + old + "]", to = "[" + name + "]";
-                for (size_t pos = 0; (pos = c.text.find(from, pos)) != std::string::npos; pos += to.size())
-                    c.text.replace(pos, from.size(), to);
-            }
+            db_.rename_field(id, name); // 抽出条件とクリップの [旧名] も変わる
             save();
             return true;
         });
