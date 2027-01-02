@@ -14,6 +14,9 @@ struct BackupOptions
 {
     size_t generations = 5;                // 1 つのデータベースにつき残す数
     uint64_t max_bytes = 20 * 1024 * 1024; // これより大きいファイルは控えを取らない
+    // 今日の控えがあっても、もう 1 つ取る (元に戻せない一括の変更の前)。今日の分は最初のものと最新の
+    // ものだけを残すので、1 日に何度取っても、前の日までの控えを押し出さない。
+    bool again = false;
 };
 
 enum class BackupResult { Made, AlreadyMade, TooLarge, Failed };

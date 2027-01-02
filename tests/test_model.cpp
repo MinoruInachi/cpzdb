@@ -1024,6 +1024,211 @@ static void test_csv_stream()
     CHECK_EQ(none.import_csv("/nonexistent/x.csv", &err), -1);
 }
 
+static void test_csv_update()
+{
+    const std::string csv = temp_path();
+    std::string err;
+    int updated = -1, added = -1;
+    CsvUpdatePlan plan;
+    auto put = [&](const std::string &text) { CHECK(write_file_atomic(csv, text)); };
+    auto get = [](const Database &d, size_t row, const char *field) {
+        return d.value(*d.record_by_id(d.record_ids()[row]), d.field_by_name(field)->id);
+    };
+    auto key_of = [](const Database &d, const char *field) { return d.field_by_name(field)->id; };
+
+    // 書き出したものをそのまま戻しても何も変わらない
+    Database db = make_sample_database();
+    const int title = key_of(db, "Title");
+    const std::string before = db.to_json();
+    put(db.to_csv(nullptr));
+    CHECK(db.plan_csv_update(csv, title, plan, &err));
+    CHECK_EQ(plan.unchanged, 8);
+    CHECK(!plan.has_changes() && plan.skipped() == 0 && plan.cleared == 0 && plan.invalid == 0);
+    CHECK(db.apply_csv_update(csv, plan, updated, added, &err));
+    CHECK_EQ(updated + added, 0);
+    CHECK_EQ(db.to_json(), before);
+
+    // キーにできるのはテキスト・数値・日付・時刻だけ。見出しは列の順
+    std::vector<int> keys;
+    put("Read,Published,notes,title,Genre,Price,Other\n");
+    CHECK(db.csv_key_fields(csv, keys, &err));
+    CHECK(keys == (std::vector<int>{key_of(db, "Published"), title, key_of(db, "Price")}));
+    CHECK(!db.plan_csv_update(csv, key_of(db, "Author"), plan, &err)); // CSV に列がない
+    CHECK(!db.plan_csv_update(csv, key_of(db, "Notes"), plan, &err));  // キーにできない型
+    CHECK(!db.plan_csv_update(csv, 999, plan, &err));
+    put("");
+    CHECK(!db.csv_key_fields(csv, keys, &err));
+    CHECK(!db.plan_csv_update(csv, title, plan, &err));
+    CHECK(!db.csv_key_fields("/nonexistent/x.csv", keys, &err));
+
+    // 更新・追加・変更なし・消える値・合わない値・飛ばす行。CSV にない列とレコードは変えない
+    put("Title,Price,Read,Rating,Published,Shelf\r\n"
+        "WHITE fang,\"1,450\",0,★★★★★,1906/5/1,A-1\r\n" // 大小を区別せずに一致。キーの表記は変えない
+        "Walden,,x,none,1854-08-09,\r\n"                  // 空欄で消える / Rating は合わない
+        "Essays,1200.0,,★★★,1580-03-01\r\n"              // 短い行、同じ意味の値
+        ",5,,,,\r\n"                                       // キーが空
+        ",,,,,\r\n"                                        // 表計算ソフトの空行
+        "New Book,300,y,odd,2026-01-02,B-2\r\n"
+        "Treasure Island,1,,,,\r\n"
+        "treasure island,2,,,,\r\n"
+        "Twice,1,,,,\r\nTwice,1,,,,\r\nTwice,1,,,,\r\n");
+    CHECK(db.plan_csv_update(csv, title, plan, &err));
+    CHECK_EQ(db.to_json(), before); // 調べるだけでは変えない
+    CHECK_EQ(plan.updated, 2);
+    CHECK_EQ(plan.added, 1);
+    CHECK_EQ(plan.unchanged, 1);
+    CHECK_EQ(plan.cleared, 1); // チェックを外すのは数えない
+    CHECK_EQ(plan.invalid, 1);
+    CHECK_EQ(plan.blank_key, 1);
+    CHECK_EQ(plan.repeated_in_csv, 5);
+    CHECK_EQ(plan.repeated_in_db, 0);
+    CHECK(plan.skipped_rows == (std::vector<int>{5, 8, 9, 10, 11, 12}));
+    CHECK(plan.new_fields == (std::vector<std::string>{"Shelf"}));
+    CHECK(db.apply_csv_update(csv, plan, updated, added, &err));
+    CHECK_EQ(updated, plan.updated);
+    CHECK_EQ(added, plan.added);
+    CHECK_EQ(db.record_count(), size_t(9));
+    CHECK_EQ(get(db, 1, "Title"), std::string("White Fang"));
+    CHECK_EQ(get(db, 1, "Price"), std::string("1450"));
+    CHECK_EQ(get(db, 1, "Read"), std::string(""));
+    CHECK_EQ(get(db, 1, "Shelf"), std::string("A-1"));
+    CHECK_EQ(get(db, 1, "Author"), std::string("Jack London"));
+    CHECK_EQ(get(db, 6, "Price"), std::string(""));
+    CHECK_EQ(get(db, 6, "Read"), std::string("1"));
+    CHECK_EQ(get(db, 6, "Rating"), std::string(""));
+    CHECK_EQ(get(db, 2, "Price"), std::string("520"));
+    CHECK_EQ(get(db, 8, "Title"), std::string("New Book"));
+    CHECK_EQ(get(db, 8, "Rating"), std::string("odd")); // 新しいレコードは追加の取り込みと同じく原文のまま
+    CHECK_EQ(db.views.size(), size_t(3));
+    // 同じ CSV をもう一度取り込んでも、増えも変わりもしない
+    const std::string after = db.to_json();
+    CHECK(db.plan_csv_update(csv, title, plan, &err));
+    CHECK(!plan.has_changes());
+    CHECK_EQ(plan.unchanged, 4);
+    CHECK(db.apply_csv_update(csv, plan, updated, added, &err));
+    CHECK_EQ(db.to_json(), after);
+
+    // 調べた後で CSV が変わったら書き込まない
+    put("Title,Price\nWalden,1\n");
+    CHECK(db.plan_csv_update(csv, title, plan, &err));
+    put("Title,Price\nWalden,22\n");
+    CHECK(!db.apply_csv_update(csv, plan, updated, added, &err));
+    CHECK_EQ(db.to_json(), after);
+
+    // 数値のキーは値で比べる。同じキーのレコードが複数あれば触らない
+    Database num = make_empty_database("num");
+    Field &code = num.add_field("Code", FieldType::Number);
+    const int code_id = code.id, name_id = key_of(num, "Name");
+    for (const char *c : {"1", "2.50", "7", "7.0", "", "1.234"}) {
+        const int id = num.add_record().id;
+        num.set_raw(*num.record_by_id(id), code_id, c);
+        num.set_raw(*num.record_by_id(id), name_id, std::string("n") + c);
+    }
+    num.field_by_id(code_id)->decimals = 2; // 値を入れた後で桁数を決めた
+    put("Name,Code,Code,Name,\nx,1.00,5,ignored,\ny,２．５,5,ignored,\nz,7,5,ignored,\nw,1.234,5,ignored,\n");
+    CHECK(num.plan_csv_update(csv, code_id, plan, &err));
+    CHECK_EQ(plan.updated, 3);
+    CHECK_EQ(plan.added, 0);
+    CHECK_EQ(plan.repeated_in_db, 1);
+    CHECK(plan.skipped_rows == (std::vector<int>{4}));
+    CHECK(plan.new_fields.empty()); // 見出しも中身もない列は作らない
+    const size_t field_count = num.fields.size();
+    CHECK(num.apply_csv_update(csv, plan, updated, added, &err));
+    CHECK_EQ(num.fields.size(), field_count);
+    CHECK_EQ(get(num, 0, "Name"), std::string("x"));
+    CHECK_EQ(get(num, 1, "Name"), std::string("y"));
+    CHECK_EQ(get(num, 2, "Name"), std::string("n7"));
+    CHECK_EQ(get(num, 3, "Name"), std::string("n7.0"));
+    CHECK_EQ(get(num, 5, "Name"), std::string("w"));
+    CHECK_EQ(get(num, 5, "Code"), std::string("1.234")); // キーは書き換えない
+
+    // 型に合わないまま入っている値は、同じ値なら変えない。ビューが 1 つなら新しい列を出す
+    num.set_raw(*num.record_by_id(num.record_ids()[4]), code_id, "N/A");
+    put("Name,Code,Day,Memo\nx,abc,2026-01-02,\"a\nb\"\nn,N/A,2026-01-03,\n");
+    CHECK(num.plan_csv_update(csv, name_id, plan, &err));
+    CHECK_EQ(plan.updated, 2);
+    CHECK_EQ(plan.invalid, 1);
+    CHECK(num.apply_csv_update(csv, plan, updated, added, &err));
+    CHECK_EQ(get(num, 0, "Code"), std::string("1"));
+    CHECK_EQ(get(num, 4, "Day"), std::string("2026-01-03"));
+    CHECK_EQ(get(num, 0, "Memo"), std::string("a\nb"));
+    CHECK_EQ(num.field_by_name("Day")->type, FieldType::Date);
+    CHECK_EQ(num.field_by_name("Memo")->type, FieldType::Note);
+    CHECK_EQ(num.view().columns.back().field_id, key_of(num, "Day"));
+
+    // 行番号は小さいものから決まった数だけ
+    std::string many = "Name,Code\n";
+    for (int i = 0; i < 50; ++i) many += ",1\n";
+    put(many);
+    CHECK(num.plan_csv_update(csv, name_id, plan, &err));
+    CHECK_EQ(plan.blank_key, 50);
+    CHECK_EQ(plan.skipped_rows.size(), CsvUpdatePlan::kMaxSkippedRows);
+    CHECK_EQ(plan.skipped_rows.back(), 11);
+
+    // 大きなインデックス付きのファイル: 少しずつ書き出し、中断しても続きから取り込める
+    const std::string path = temp_path();
+    Database big = make_empty_database("big");
+    big.add_field("Qty", FieldType::Number);
+    const int big_name = key_of(big, "Name");
+    for (int i = 0; i < 9000; ++i) {
+        const int id = big.add_record().id;
+        big.set_raw(*big.record_by_id(id), big_name, "item " + std::to_string(i));
+        big.set_raw(*big.record_by_id(id), key_of(big, "Qty"), "1");
+    }
+    DbStorage st;
+    CHECK(st.create(path, big, FileFormat::Indexed, &err));
+    big.cache_limit = 64;
+    std::string text = "Name,Qty\n";
+    for (int i = 11999; i >= 0; --i) text += "item " + std::to_string(i) + "," + (i % 3 ? "2" : "1") + "\n";
+    put(text);
+    int calls = 0;
+    big.progress_hook = [&](uint64_t done, uint64_t total, bool cancellable) {
+        CHECK(done <= total && cancellable);
+        return ++calls < 2;
+    };
+    CHECK(!big.plan_csv_update(csv, big_name, plan, &err));
+    CHECK_EQ(err, std::string("Cancelled"));
+    CHECK(big.cancelled());
+    big.reset_cancel();
+    calls = -1000;
+    CHECK(big.plan_csv_update(csv, big_name, plan, &err));
+    CHECK_EQ(plan.updated, 6000);
+    CHECK_EQ(plan.added, 3000);
+    CHECK_EQ(plan.unchanged, 3000);
+    CHECK(!big.has_unsaved_records());
+    calls = -12; // 12 回目の知らせの少し後で中断する (追加が済み、更新の途中)
+    CHECK(big.apply_csv_update(csv, plan, updated, added, &err));
+    CHECK(big.cancelled());
+    CHECK_EQ(added, 3000);
+    CHECK(updated > 0 && updated < 6000);
+    CHECK(big.dirty_record_ids().size() <= 1000);
+    const int first = updated;
+    big.reset_cancel();
+    big.progress_hook = nullptr;
+    CHECK(big.plan_csv_update(csv, big_name, plan, &err));
+    CHECK_EQ(plan.added, 0);
+    CHECK_EQ(plan.updated, 6000 - first);
+    CHECK(big.apply_csv_update(csv, plan, updated, added, &err));
+    CHECK_EQ(updated, 6000 - first);
+    CHECK(st.save(big, &err));
+    st.close();
+    {
+        DbStorage other;
+        Database back;
+        CHECK(other.open(path, back, &err));
+        CHECK_EQ(back.record_count(), size_t(12000));
+        int wrong = 0;
+        back.for_each_record([&](const Record &r) {
+            const int i = std::stoi(back.value(r, big_name).substr(5));
+            if (back.value(r, key_of(back, "Qty")) != (i % 3 ? "2" : "1")) ++wrong;
+            return true;
+        });
+        CHECK_EQ(wrong, 0);
+    }
+    std::remove(path.c_str());
+    std::remove(csv.c_str());
+}
+
 static void test_cancel()
 {
     std::string err;
@@ -1563,6 +1768,23 @@ static void test_backup()
     CHECK(!read_file(store + "20200101-120000_Books.cdx.tmp", text)); // 書きかけは片付ける
     CHECK(!delete_backup(dir, "memo.txt", &err));
 
+    // 一括の変更の前には、今日の控えがあってももう 1 つ取る。今日の分は最初と最新だけを残す
+    BackupOptions again;
+    again.again = true;
+    const std::string first = files[0].id;
+    for (const char *v : {"v3", "v4", "v5"}) {
+        put(dir + "/Books.cdx", v);
+        CHECK(make_daily_backup(dir, "Books.cdx", &err, again) == BackupResult::Made);
+    }
+    files = list_backups(dir, "Books.cdx");
+    CHECK_EQ(files.size(), size_t(5));
+    CHECK(read_file(store + files[0].id, text) && text == "v5");
+    CHECK_EQ(files[1].id, first);
+    CHECK_EQ(files[2].id.substr(0, 8), std::string("20200106"));
+    CHECK_EQ(files[4].id.substr(0, 8), std::string("20200104"));
+    CHECK(make_daily_backup(dir, "Books.cdx", &err) == BackupResult::AlreadyMade);
+    put(dir + "/Books.cdx", "v2");
+
     // 時計が戻っていても (控えの日付が未来でも)、今取った控えは消さない
     for (const auto &f : files) CHECK(delete_backup(dir, f.id, &err));
     for (int d = 1; d <= 5; ++d) put(store + "2999010" + std::to_string(d) + "-120000_Books.cdx", "x");
@@ -1934,6 +2156,7 @@ int main()
     test_view_cache();
     test_view_cache_date();
     test_csv_stream();
+    test_csv_update();
     test_cancel();
     test_undo();
     test_undo_random();

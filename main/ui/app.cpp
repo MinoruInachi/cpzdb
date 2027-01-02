@@ -188,6 +188,10 @@ const char *kHelp =
     " stays JSON. Menu converts between the two.\n"
     " Esc cancels a long operation (Working... box).\n"
     " CSV import/export also uses ~/cpzdb.\n"
+    " Import CSV (update by key), in the Menu:\n"
+    "   rows whose key matches a record update it,\n"
+    "   other rows are added. You see the numbers\n"
+    "   before anything changes.\n"
     " In the file list, D moves a file to the trash\n"
     " and T shows the trash (restore / delete).\n"
     " B shows the backups made before the first\n"
@@ -620,6 +624,7 @@ bool DbApp::open_file(const std::string &path, bool quiet)
     }
     db_ = std::move(db);
     undo_.clear();
+    csv_key_field_ = 0;
     new_id_ = 0;
     db_.progress_hook = [this](uint64_t done, uint64_t total, bool cancellable) {
         return show_progress(done, total, cancellable);
@@ -737,7 +742,7 @@ void DbApp::prompt_new_database()
     });
 }
 
-void DbApp::choose_csv(bool into_current)
+void DbApp::choose_csv(CsvImport how)
 {
     std::vector<std::string> csvs;
     if (DIR *dir = opendir(data_dir_.c_str())) {
@@ -754,41 +759,154 @@ void DbApp::choose_csv(bool into_current)
     }
     std::vector<MenuItem> items;
     for (const auto &c : csvs) items.push_back({c, file_mtime(db_path(c)).substr(0, 10)});
-    modals_->push<MenuModal>(into_current ? "CSV to import (append)" : "New database from CSV", items,
-                             [this, csvs, into_current](int index) {
+    const char *title = how == CsvImport::Append   ? "CSV to import (append)"
+                        : how == CsvImport::Update ? "CSV to import (update by key)"
+                                                   : "New database from CSV";
+    modals_->push<MenuModal>(title, items, [this, csvs, how](int index) {
         const std::string &name = csvs[static_cast<size_t>(index)];
-        std::string error;
-        if (into_current) {
-            const int n = db_.import_csv(db_path(name), &error);
-            if (n < 0) {
-                flash(error, true);
-                return;
-            }
-            undo_.clear(); // 取り込みは取り消せない。U でその前の操作が戻ると紛らわしい
-            const bool cancelled = db_.cancelled();
-            save();
-            refresh_ids();
-            flash((cancelled ? "Cancelled: " : "") + std::to_string(n) + " records imported", cancelled);
-            return;
-        }
-        std::string title = name.substr(0, name.size() - 4);
-        if (db_exists(sanitize_filename(title))) title += "_csv";
-        // 先に空のデータベースを作って開き、そこへ取り込む (取り込み中も少しずつ書き出すので、
-        // CSV がメモリより大きくてもよい)
-        Database empty;
-        empty.title = title;
-        create_database(title, std::move(empty));
-        if (!has_db_) return;
-        const int n = db_.import_csv(db_path(name), &error);
-        if (n < 0) {
-            flash(error, true);
-            return;
-        }
-        const bool cancelled = db_.cancelled();
-        save();
-        refresh_ids();
-        flash((cancelled ? "Cancelled: " : "") + std::to_string(n) + " records imported", cancelled);
+        if (how == CsvImport::Append) import_csv_append(name);
+        else if (how == CsvImport::Update) choose_csv_key(name);
+        else import_csv_new(name);
     });
+}
+
+void DbApp::import_csv_append(const std::string &name)
+{
+    std::string error;
+    const int n = db_.import_csv(db_path(name), &error);
+    if (n < 0) {
+        flash(error, true);
+        return;
+    }
+    undo_.clear(); // 取り込みは取り消せない。U でその前の操作が戻ると紛らわしい
+    const bool cancelled = db_.cancelled();
+    save();
+    refresh_ids();
+    flash((cancelled ? "Cancelled: " : "") + std::to_string(n) + " records imported", cancelled);
+}
+
+void DbApp::import_csv_new(const std::string &name)
+{
+    std::string title = name.substr(0, name.size() - 4);
+    if (db_exists(sanitize_filename(title))) title += "_csv";
+    // 先に空のデータベースを作って開き、そこへ取り込む (取り込み中も少しずつ書き出すので、
+    // CSV がメモリより大きくてもよい)
+    Database empty;
+    empty.title = title;
+    create_database(title, std::move(empty));
+    if (!has_db_) return;
+    std::string error;
+    const int n = db_.import_csv(db_path(name), &error);
+    if (n < 0) {
+        flash(error, true);
+        return;
+    }
+    const bool cancelled = db_.cancelled();
+    save();
+    refresh_ids();
+    flash((cancelled ? "Cancelled: " : "") + std::to_string(n) + " records imported", cancelled);
+}
+
+void DbApp::choose_csv_key(const std::string &name)
+{
+    std::vector<int> ids;
+    std::string error;
+    if (!db_.csv_key_fields(db_path(name), ids, &error)) {
+        flash(error, true);
+        return;
+    }
+    if (ids.empty()) {
+        flash("No column matches a field usable as key", true);
+        return;
+    }
+    std::vector<MenuItem> items;
+    int selected = 0;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const Field *f = db_.field_by_id(ids[i]);
+        items.push_back({f->name, field_type_name(f->type)});
+        if (f->id == csv_key_field_) selected = static_cast<int>(i);
+    }
+    modals_->push<MenuModal>("Key field (same value = same record)", items,
+                             [this, name, ids](int index) {
+        preview_csv_update(name, ids[static_cast<size_t>(index)]);
+    }, selected);
+}
+
+// 何件変わるかを示し、Enter で取り込む。ここまではデータベースを変えない。
+void DbApp::preview_csv_update(const std::string &name, int key_field)
+{
+    auto plan = std::make_shared<CsvUpdatePlan>();
+    std::string error;
+    if (!db_.plan_csv_update(db_path(name), key_field, *plan, &error)) {
+        flash(error, true);
+        return;
+    }
+    csv_key_field_ = key_field;
+    const auto records = [](int n) { return std::to_string(n) + (n == 1 ? " record" : " records"); };
+    // 値が消える・残る欄の数は、スクロールしなくても見える位置に出す
+    std::string text = "Update: " + records(plan->updated) + "\n" +
+                       "Add: " + records(plan->added) + "\n" +
+                       "No change: " + records(plan->unchanged) + "\n";
+    if (plan->cleared) text += "Values erased by blank cells: " + std::to_string(plan->cleared) + "\n";
+    if (plan->invalid) text += "Invalid cells (old value kept): " + std::to_string(plan->invalid) + "\n";
+    if (plan->skipped()) {
+        std::string rows;
+        for (int r : plan->skipped_rows) rows += (rows.empty() ? "" : ", ") + std::to_string(r);
+        if (plan->skipped() > static_cast<int>(plan->skipped_rows.size())) rows += ", ...";
+        text += "Skip: " + std::to_string(plan->skipped()) + (plan->skipped() == 1 ? " row (" : " rows (") + rows +
+                ")\n";
+        if (plan->blank_key) text += "  key is blank: " + std::to_string(plan->blank_key) + "\n";
+        if (plan->repeated_in_csv) text += "  key repeated in the CSV: " + std::to_string(plan->repeated_in_csv) + "\n";
+        if (plan->repeated_in_db)
+            text += "  several records have the key: " + std::to_string(plan->repeated_in_db) + "\n";
+    }
+    if (!plan->new_fields.empty()) {
+        text += "New fields: ";
+        for (size_t i = 0; i < plan->new_fields.size(); ++i) text += (i ? ", " : "") + plan->new_fields[i];
+        text += "\n";
+    }
+    const Field *key = db_.field_by_id(key_field);
+    const bool changes = plan->has_changes();
+    if (!changes) text += "\nThere is nothing to import.\n";
+    auto &msg = modals_->push<MessageModal>("Update by " + fit_width(key->name, 14) + ": " + fit_width(name, 20), text,
+                                            changes ? "Enter:Import (no undo)  Esc:Cancel  ↑↓:Scroll" : "");
+    if (!changes) return;
+    auto accepted = std::make_shared<bool>(false);
+    msg.extra_keys = [accepted](const Key &key) {
+        if (!key.repeat && key.code == KEY_ENTER) *accepted = true;
+        return false;
+    };
+    msg.on_done = [this, name, plan, accepted] {
+        if (*accepted) apply_csv_update(name, *plan);
+        else flash("Import cancelled");
+    };
+}
+
+void DbApp::apply_csv_update(const std::string &name, const CsvUpdatePlan &plan)
+{
+    // 上書きは元に戻せないので、今日の控えがあっても、直前の状態をもう 1 つ写しておく
+    save();
+    BackupOptions again;
+    again.again = true;
+    std::string error, backup_error;
+    make_daily_backup(data_dir_, path_.substr(path_.find_last_of('/') + 1), &backup_error, again);
+    backup_days_[path_] = today_string();
+
+    int updated = 0, added = 0;
+    const bool ok = db_.apply_csv_update(db_path(name), plan, updated, added, &error);
+    const bool cancelled = db_.cancelled();
+    undo_.clear();
+    save();
+    refresh_ids();
+    if (!ok) {
+        flash(error, true);
+        return;
+    }
+    std::string message = (cancelled ? "Cancelled: " : "") + std::to_string(updated) + " updated, " +
+                          std::to_string(added) + " added";
+    if (!cancelled && plan.skipped()) message += ", " + std::to_string(plan.skipped()) + " skipped";
+    if (!backup_error.empty()) message += ". " + backup_error;
+    flash(message, cancelled || !backup_error.empty());
 }
 
 void DbApp::export_csv(bool view_only)
@@ -1113,7 +1231,8 @@ void DbApp::show_main_menu()
     });
     add("Export CSV (this view)", "", [this] { export_csv(true); });
     add("Export CSV (all fields)", "", [this] { export_csv(false); });
-    add("Import CSV (append)", "", [this] { choose_csv(true); });
+    add("Import CSV (append)", "", [this] { choose_csv(CsvImport::Append); });
+    add("Import CSV (update by key)", "", [this] { choose_csv(CsvImport::Update); });
     add(store_.format() == FileFormat::Json ? "Convert to indexed format" : "Convert to JSON format",
         std::string("now ") + file_format_name(store_.format()), [this] { convert_format(); });
     add("Rename database", "", [this] {
@@ -1686,7 +1805,7 @@ void DbApp::key_files(const Key &key)
     else if (key.repeat) return;
     else if (key.code == KEY_ENTER && n) open_file(db_path(files_[static_cast<size_t>(files_sel_)]));
     else if (key.code == KEY_N) prompt_new_database();
-    else if (key.code == KEY_I) choose_csv(false);
+    else if (key.code == KEY_I) choose_csv(CsvImport::NewDatabase);
     else if (key.code == KEY_D && n) {
         const std::string name = files_[static_cast<size_t>(files_sel_)];
         modals_->push<ConfirmModal>("Move \"" + name + "\" to trash?", [this, name] { delete_file(name); });

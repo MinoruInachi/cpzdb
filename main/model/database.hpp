@@ -204,6 +204,46 @@ private:
     bool started_ = false;
 };
 
+// CSV のキー照合更新の下調べの結果。キーが同じレコードがあれば更新し、なければ追加する。
+struct CsvUpdatePlan
+{
+    int key_field = 0;
+    int updated = 0;   // 値が変わるレコード
+    int added = 0;     // 追加するレコード
+    int unchanged = 0; // キーが一致し、値がすべて同じレコード
+    int cleared = 0;   // CSV の空欄で消える値
+    int invalid = 0;   // 型に合わないので、今の値を残す欄
+    // 取り込まない行。どのレコードのことか決められないもの
+    int blank_key = 0;
+    int repeated_in_csv = 0; // 同じキーの行が CSV に 2 つ以上ある
+    int repeated_in_db = 0;  // 同じキーのレコードが 2 つ以上ある
+    std::vector<int> skipped_rows;       // その行番号 (見出しが 1 行目)。小さい順に kMaxSkippedRows まで
+    std::vector<std::string> new_fields; // 新しく作るフィールド
+    int skipped() const { return blank_key + repeated_in_csv + repeated_in_db; }
+    bool has_changes() const { return updated || added || !new_fields.empty(); }
+    static constexpr size_t kMaxSkippedRows = 10;
+
+private:
+    friend class Database;
+    struct Column
+    {
+        int field_id = 0; // 0 なら new_name で作る。作らない列は use = false
+        std::string new_name;
+        FieldType type = FieldType::Text;
+        bool use = true;
+    };
+    struct Match
+    {
+        int record_id = 0; // 0 なら追加
+        int first_row = 0; // CSV で最初に出た行番号
+        int rows = 0;      // CSV での行数
+        bool repeated = false; // 同じキーのレコードが複数ある
+    };
+    std::vector<Column> columns;
+    std::unordered_map<std::string, Match> matches;
+    std::string file_state; // 下調べしたときのファイルの大きさと日時
+};
+
 class Database
 {
 public:
@@ -352,9 +392,22 @@ public:
     // ファイルは 2 回 (型の推定と取り込み) 先頭から読む。全体をメモリに読み込まない。
     int import_csv(const std::string &path, std::string *error = nullptr);
 
+    // CSV のキー照合更新: plan で調べて件数を示し、確認を得てから apply で書き込む。
+    // キーは型に合わせて比べる (数値の 1 と 1.0、文字の大小・全角半角は区別しない)。
+    // キーにできるのは、CSV の見出しにあるフィールドのうちテキスト・数値・日付・時刻。列の順に返す。
+    bool csv_key_fields(const std::string &path, std::vector<int> &field_ids, std::string *error = nullptr) const;
+    // データベースは変えない。中断したら false (cancelled() が true)。
+    bool plan_csv_update(const std::string &path, int key_field, CsvUpdatePlan &plan,
+                         std::string *error = nullptr) const;
+    // plan の後でデータベースを変えないこと。CSV が変わっていたら何もせず false。
+    // 途中で中断したら、そこまでの分を残して true (cancelled() が true)。もう一度行えば残りを取り込める。
+    bool apply_csv_update(const std::string &path, const CsvUpdatePlan &plan, int &updated, int &added,
+                          std::string *error = nullptr);
+
 private:
     int import_csv_from(const std::function<std::unique_ptr<CsvReader>()> &open, uint64_t total_bytes,
                         std::string *error);
+    void show_new_fields(const std::vector<int> &field_ids);
     // 進み具合を知らせ、続けてよければ true。中断を求められたら cancelled_ を立てて false。
     bool report_progress(uint64_t done, uint64_t total) const;
     struct CacheEntry

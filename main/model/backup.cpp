@@ -3,6 +3,7 @@
 
 #include "database.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -68,9 +69,10 @@ BackupResult make_daily_backup(const std::string &data_dir, const std::string &n
                                const BackupOptions &options)
 {
     const std::string today = today_string();
-    const std::vector<StampedFile> old = list_backups(data_dir, name);
-    for (const auto &f : old)
-        if (f.time.compare(0, today.size(), today) == 0) return BackupResult::AlreadyMade;
+    std::vector<StampedFile> old = list_backups(data_dir, name); // 新しい順
+    const auto made_today = [&](const StampedFile &f) { return f.time.compare(0, today.size(), today) == 0; };
+    const auto todays = std::count_if(old.begin(), old.end(), made_today);
+    if (todays > 0 && !options.again) return BackupResult::AlreadyMade;
 
     const std::string source = data_dir + "/" + name, dir = backup_dir(data_dir);
     struct stat st{};
@@ -95,6 +97,11 @@ BackupResult make_daily_backup(const std::string &data_dir, const std::string &n
         return BackupResult::Failed;
     }
     // 新しい控えができてから古いものを消す。時計が戻っていても、今取った控えは消さない。
+    for (auto left = todays; left > 1; --left) { // 今日の分は最初のものだけ残す
+        const auto it = std::find_if(old.begin(), old.end(), made_today);
+        delete_stamped_file(dir, it->id, nullptr);
+        old.erase(it);
+    }
     for (size_t i = options.generations > 0 ? options.generations - 1 : 0; i < old.size(); ++i)
         delete_stamped_file(dir, old[i].id, nullptr);
     return BackupResult::Made;

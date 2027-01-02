@@ -1873,6 +1873,66 @@ bool Database::export_csv(const std::string &path, const View *v, std::string *e
     return w.commit(error);
 }
 
+namespace {
+
+// 新しく作るフィールドの型を列の中身から推定する (日付 → 数値 → ノート → テキスト)
+struct ColumnGuess
+{
+    bool any = false, all_date = true, all_number = true, newline = false;
+
+    void see(const std::string &cell)
+    {
+        if (cell.find('\n') != std::string::npos) newline = true;
+        const std::string v = trim(cell);
+        if (v.empty()) return;
+        any = true;
+        if (all_date) {
+            Field probe;
+            probe.type = FieldType::Date;
+            std::string out;
+            const bool looks_date = v.size() >= 8 && v.find_first_of("-/") != std::string::npos;
+            if (!looks_date || !normalize_value(probe, v, out)) all_date = false;
+        }
+        double d;
+        if (all_number && !parse_number(v, d)) all_number = false;
+    }
+    FieldType type() const
+    {
+        if (any && all_date) return FieldType::Date;
+        if (any && all_number) return FieldType::Number;
+        return newline ? FieldType::Note : FieldType::Text; // 改行を含む列はノートにする
+    }
+};
+
+void set_guessed_type(Field &field, FieldType type)
+{
+    field.type = type;
+    if (type == FieldType::Date) field.width = 10;
+    else if (type == FieldType::Number) field.width = 8;
+    else if (type == FieldType::Note) field.width = 16;
+}
+
+std::string csv_field_name(const std::string &heading, size_t column)
+{
+    const std::string name = trim(heading);
+    return name.empty() ? "Field" + std::to_string(column + 1) : name;
+}
+
+// CSV ファイルを先頭から読む。開けなければ null。
+std::unique_ptr<CsvReader> csv_from_file(const std::string &path, std::string *error)
+{
+    std::shared_ptr<std::FILE> fp(std::fopen(path.c_str(), "rb"), [](std::FILE *f) {
+        if (f) std::fclose(f);
+    });
+    if (!fp) {
+        if (error) *error = "Cannot open: " + path;
+        return nullptr;
+    }
+    return std::make_unique<CsvReader>([fp](char *buf, size_t size) { return std::fread(buf, 1, size, fp.get()); });
+}
+
+} // namespace
+
 int Database::import_csv_text(const std::string &text, std::string *error)
 {
     return import_csv_from([&text] { return csv_from_string(text); }, text.size(), error);
@@ -1890,8 +1950,7 @@ int Database::import_csv_from(const std::function<std::unique_ptr<CsvReader>()> 
     std::vector<int> map(header.size(), 0);
     std::vector<bool> created(header.size(), false);
     for (size_t c = 0; c < header.size(); ++c) {
-        std::string name = trim(header[c]);
-        if (name.empty()) name = "Field" + std::to_string(c + 1);
+        const std::string name = csv_field_name(header[c], c);
         if (const Field *f = field_by_name(name)) {
             map[c] = f->id;
         } else {
@@ -1899,12 +1958,8 @@ int Database::import_csv_from(const std::function<std::unique_ptr<CsvReader>()> 
             created[c] = true;
         }
     }
-    // 1 回目: 新しく作ったフィールドの型を中身から推定する (日付 → 数値 → ノート → テキスト)
-    struct Guess
-    {
-        bool any = false, all_date = true, all_number = true, newline = false;
-    };
-    std::vector<Guess> guess(header.size());
+    // 1 回目: 新しく作ったフィールドの型を中身から推定する
+    std::vector<ColumnGuess> guess(header.size());
     const bool need_guess = std::find(created.begin(), created.end(), true) != created.end();
     // 進み具合: 推定で 1 回、取り込みで 1 回読むので、合わせて total_bytes * 2
     const uint64_t total = total_bytes * (need_guess ? 2 : 1);
@@ -1922,32 +1977,11 @@ int Database::import_csv_from(const std::function<std::unique_ptr<CsvReader>()> 
                 if (error) *error = "Cancelled";
                 return -1;
             }
-            for (size_t c = 0; c < header.size() && c < row.size(); ++c) {
-                if (!created[c]) continue;
-                Guess &g = guess[c];
-                if (row[c].find('\n') != std::string::npos) g.newline = true;
-                const std::string v = trim(row[c]);
-                if (v.empty()) continue;
-                g.any = true;
-                if (g.all_date) {
-                    Field probe;
-                    probe.type = FieldType::Date;
-                    std::string out;
-                    const bool looks_date = v.size() >= 8 && v.find_first_of("-/") != std::string::npos;
-                    if (!looks_date || !normalize_value(probe, v, out)) g.all_date = false;
-                }
-                double d;
-                if (g.all_number && !parse_number(v, d)) g.all_number = false;
-            }
+            for (size_t c = 0; c < header.size() && c < row.size(); ++c)
+                if (created[c]) guess[c].see(row[c]);
         }
-        for (size_t c = 0; c < header.size(); ++c) {
-            if (!created[c]) continue;
-            Field *f = field_by_id(map[c]);
-            const Guess &g = guess[c];
-            if (g.any && g.all_date) f->type = FieldType::Date, f->width = 10;
-            else if (g.any && g.all_number) f->type = FieldType::Number, f->width = 8;
-            else if (g.newline) f->type = FieldType::Note, f->width = 16; // 改行を含む列はノートにする
-        }
+        for (size_t c = 0; c < header.size(); ++c)
+            if (created[c]) set_guessed_type(*field_by_id(map[c]), guess[c].type());
         reader = open();
         if (!reader || !reader->next(header)) {
             if (error) *error = "Cannot read CSV";
@@ -1969,17 +2003,24 @@ int Database::import_csv_from(const std::function<std::unique_ptr<CsvReader>()> 
         }
         ++count;
     }
-    // 新しい列を既定ビューにも出す
+    std::vector<int> new_ids;
+    for (size_t c = 0; c < header.size(); ++c)
+        if (created[c]) new_ids.push_back(map[c]);
+    show_new_fields(new_ids);
+    return count;
+}
+
+// 取り込みで作った列を既定ビューにも出す
+void Database::show_new_fields(const std::vector<int> &field_ids)
+{
     if (views.empty()) {
         ensure_view();
     } else if (views.size() == 1) {
-        for (size_t c = 0; c < header.size(); ++c) {
-            if (!created[c]) continue;
-            const Field *f = field_by_id(map[c]);
-            if (f->type != FieldType::Note) views[0].columns.push_back({f->id, f->width});
+        for (int id : field_ids) {
+            const Field *f = field_by_id(id);
+            if (f && f->type != FieldType::Note) views[0].columns.push_back({f->id, f->width});
         }
     }
-    return count;
 }
 
 int Database::import_csv(const std::string &path, std::string *error)
@@ -1989,20 +2030,284 @@ int Database::import_csv(const std::string &path, std::string *error)
         if (error) *error = "Cannot open: " + path;
         return -1;
     }
-    std::shared_ptr<std::FILE> fp;
-    auto open = [&]() -> std::unique_ptr<CsvReader> {
-        fp.reset(std::fopen(path.c_str(), "rb"), [](std::FILE *f) {
-            if (f) std::fclose(f);
-        });
-        if (!fp) return nullptr;
-        std::FILE *raw = fp.get();
-        return std::make_unique<CsvReader>([raw](char *buf, size_t size) { return std::fread(buf, 1, size, raw); });
-    };
-    if (!open()) {
+    if (!csv_from_file(path, error)) return -1;
+    return import_csv_from([&path] { return csv_from_file(path, nullptr); }, static_cast<uint64_t>(st.st_size), error);
+}
+
+// ---- CSV のキー照合更新 ---------------------------------------------------
+
+namespace {
+
+bool usable_as_key(FieldType type)
+{
+    return type == FieldType::Text || type == FieldType::Number || type == FieldType::Date || type == FieldType::Time;
+}
+
+// 照合に使う形。空なら空文字列。小数桁数を後から変えた値もあるので、レコード側の値もこれに通す。
+std::string match_key(const Field &field, const std::string &value)
+{
+    std::string v, key;
+    if (!normalize_value(field, value, v)) v = trim(value);
+    if (!v.empty()) append_sort_key(key, field, v);
+    return key;
+}
+
+enum class CellChange { Same, Set, Clear, Invalid };
+
+// 今の値が stored の欄に cell を取り込むとどうなるか。Set なら out に新しい値を入れる。
+CellChange cell_change(const Field &field, const std::string &stored, const std::string &cell, std::string &out)
+{
+    if (cell == stored) return CellChange::Same; // 型に合わない値や、桁数を変える前の値もそのまま
+    if (!normalize_value(field, cell, out)) return trim(cell) == stored ? CellChange::Same : CellChange::Invalid;
+    if (out == stored) return CellChange::Same;
+    // チェックを外すのは普通の変更で、値が消えるわけではない
+    return out.empty() && field.type != FieldType::Check ? CellChange::Clear : CellChange::Set;
+}
+
+bool blank_row(const std::vector<std::string> &row)
+{
+    return std::all_of(row.begin(), row.end(), [](const std::string &cell) { return trim(cell).empty(); });
+}
+
+// 大きさと更新日時。調べてから書き込むまでの間にファイルが変わったかを見分ける。
+bool file_state_of(const std::string &path, std::string &state, uint64_t &size, std::string *error)
+{
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0) {
         if (error) *error = "Cannot open: " + path;
-        return -1;
+        return false;
     }
-    return import_csv_from(open, static_cast<uint64_t>(st.st_size), error);
+    size = static_cast<uint64_t>(st.st_size);
+    state = std::to_string(size) + "/" + std::to_string(st.st_ino) + "/" + std::to_string(st.st_mtim.tv_sec) + "." +
+            std::to_string(st.st_mtim.tv_nsec);
+    return true;
+}
+
+// 読んだ行数が一定数になるごとに進み具合を知らせる
+constexpr int kCsvReportRows = 500;
+constexpr uint64_t kCsvReportMin = 64 * 1024;
+
+} // namespace
+
+bool Database::csv_key_fields(const std::string &path, std::vector<int> &field_ids, std::string *error) const
+{
+    field_ids.clear();
+    const auto reader = csv_from_file(path, error);
+    if (!reader) return false;
+    std::vector<std::string> header;
+    if (!reader->next(header)) {
+        if (error) *error = "CSV is empty";
+        return false;
+    }
+    for (size_t c = 0; c < header.size(); ++c) {
+        const Field *f = field_by_name(csv_field_name(header[c], c));
+        if (f && usable_as_key(f->type) && std::find(field_ids.begin(), field_ids.end(), f->id) == field_ids.end())
+            field_ids.push_back(f->id);
+    }
+    return true;
+}
+
+bool Database::plan_csv_update(const std::string &path, int key_field, CsvUpdatePlan &plan, std::string *error) const
+{
+    plan = CsvUpdatePlan();
+    plan.key_field = key_field;
+    const Field *key = field_by_id(key_field);
+    uint64_t size = 0;
+    if (!file_state_of(path, plan.file_state, size, error)) return false;
+    const auto reader = csv_from_file(path, error);
+    if (!reader) return false;
+    std::vector<std::string> header, row;
+    if (!reader->next(header)) {
+        if (error) *error = "CSV is empty";
+        return false;
+    }
+
+    // 見出しとフィールドの対応。同じ見出しが 2 つあれば左の列を使う。
+    std::vector<const Field *> fields_of(header.size(), nullptr);
+    size_t key_column = header.size();
+    for (size_t c = 0; c < header.size(); ++c) {
+        CsvUpdatePlan::Column col;
+        const std::string name = csv_field_name(header[c], c);
+        if (const Field *f = field_by_name(name)) col.field_id = f->id, fields_of[c] = f;
+        else col.new_name = name;
+        for (const auto &other : plan.columns)
+            if (col.field_id ? other.field_id == col.field_id : equals_ci(other.new_name, col.new_name)) col.use = false;
+        if (col.use && col.field_id == key_field) key_column = c;
+        plan.columns.push_back(col);
+    }
+    if (!key || !usable_as_key(key->type) || key_column == header.size()) {
+        if (error) *error = "The CSV has no column for the key field";
+        return false;
+    }
+
+    if (!for_each_record([&](const Record &r) {
+            const std::string k = match_key(*key, value(r, key_field));
+            if (k.empty()) return true;
+            CsvUpdatePlan::Match &m = plan.matches[k];
+            if (m.record_id) m.repeated = true;
+            else m.record_id = r.id;
+            return true;
+        })) {
+        if (error) *error = cancelled() ? "Cancelled" : "Read error";
+        return false;
+    }
+
+    // 1 行ずつ今のレコードと比べる。同じキーが後の行に出てきたら、先の行の分は数えなかったことにする。
+    struct Effect
+    {
+        bool change = false;
+        int cleared = 0, invalid = 0;
+    };
+    std::unordered_map<std::string, Effect> effects; // 変更・消える値・合わない値のどれかがある行だけ
+    std::vector<ColumnGuess> guess(header.size());
+    std::vector<int> skipped;
+    auto skip_row = [&](int number) {
+        // 小さい方から kMaxSkippedRows 個だけ覚える
+        skipped.insert(std::upper_bound(skipped.begin(), skipped.end(), number), number);
+        if (skipped.size() > CsvUpdatePlan::kMaxSkippedRows) skipped.pop_back();
+    };
+    std::string out;
+    for (int number = 2; reader->next(row); ++number) {
+        if (size >= kCsvReportMin && number % kCsvReportRows == 0 && !report_progress(reader->bytes_read(), size)) {
+            if (error) *error = "Cancelled";
+            return false;
+        }
+        if (blank_row(row)) continue; // 表計算ソフトが書く ",,," だけの行
+        for (size_t c = 0; c < header.size() && c < row.size(); ++c)
+            if (!plan.columns[c].field_id) guess[c].see(row[c]);
+        const std::string k = key_column < row.size() ? match_key(*key, row[key_column]) : std::string();
+        if (k.empty()) {
+            ++plan.blank_key;
+            skip_row(number);
+            continue;
+        }
+        CsvUpdatePlan::Match &m = plan.matches[k];
+        if (++m.rows == 1) m.first_row = number;
+        if (m.repeated) {
+            ++plan.repeated_in_db;
+            skip_row(number);
+            continue;
+        }
+        if (m.rows > 1) {
+            if (m.rows == 2) {
+                ++plan.repeated_in_csv;
+                skip_row(m.first_row);
+                effects.erase(k);
+            }
+            ++plan.repeated_in_csv;
+            skip_row(number);
+            continue;
+        }
+        if (!m.record_id) continue;
+        const Record *r = record_by_id(m.record_id);
+        if (!r) {
+            if (error) *error = "Read error";
+            return false;
+        }
+        Effect e;
+        for (size_t c = 0; c < header.size() && c < row.size(); ++c) {
+            if (!plan.columns[c].use || c == key_column) continue;
+            if (!fields_of[c]) { // 新しいフィールド
+                if (!trim(row[c]).empty()) e.change = true;
+                continue;
+            }
+            switch (cell_change(*fields_of[c], value(*r, fields_of[c]->id), row[c], out)) {
+            case CellChange::Same: break;
+            case CellChange::Clear: ++e.cleared; [[fallthrough]];
+            case CellChange::Set: e.change = true; break;
+            case CellChange::Invalid: ++e.invalid; break;
+            }
+        }
+        if (e.change || e.invalid) effects[k] = e;
+    }
+    for (const auto &kv : plan.matches) {
+        if (kv.second.rows != 1 || kv.second.repeated) continue;
+        if (kv.second.record_id) ++plan.unchanged;
+        else ++plan.added;
+    }
+    for (const auto &kv : effects) {
+        plan.cleared += kv.second.cleared;
+        plan.invalid += kv.second.invalid;
+        if (kv.second.change) ++plan.updated, --plan.unchanged;
+    }
+    plan.skipped_rows = skipped;
+    for (size_t c = 0; c < header.size(); ++c) {
+        CsvUpdatePlan::Column &col = plan.columns[c];
+        if (col.field_id || !col.use) continue;
+        if (trim(header[c]).empty() && !guess[c].any) col.use = false; // 見出しも中身もない列
+        else col.type = guess[c].type(), plan.new_fields.push_back(col.new_name);
+    }
+    return true;
+}
+
+bool Database::apply_csv_update(const std::string &path, const CsvUpdatePlan &plan, int &updated, int &added,
+                                std::string *error)
+{
+    updated = added = 0;
+    std::string state;
+    uint64_t size = 0;
+    if (!file_state_of(path, state, size, error)) return false;
+    if (state != plan.file_state) {
+        if (error) *error = "The CSV file has changed. Import it again.";
+        return false;
+    }
+    const auto reader = csv_from_file(path, error);
+    if (!reader) return false;
+    std::vector<std::string> row;
+    if (!reader->next(row)) {
+        if (error) *error = "Cannot read CSV";
+        return false;
+    }
+    std::vector<int> ids(plan.columns.size(), 0), new_ids;
+    size_t key_column = plan.columns.size();
+    for (size_t c = 0; c < plan.columns.size(); ++c) {
+        const CsvUpdatePlan::Column &col = plan.columns[c];
+        if (!col.use) continue;
+        ids[c] = col.field_id;
+        if (!ids[c]) {
+            Field &f = add_field(col.new_name, FieldType::Text);
+            set_guessed_type(f, col.type);
+            ids[c] = f.id;
+            new_ids.push_back(f.id);
+        }
+        if (ids[c] == plan.key_field) key_column = c;
+    }
+    show_new_fields(new_ids);
+
+    const Field *key = field_by_id(plan.key_field);
+    std::vector<std::pair<int, std::string>> changes; // フィールド id と新しい値
+    std::string out;
+    for (int number = 2; reader->next(row); ++number) {
+        if (size >= kCsvReportMin && number % kCsvReportRows == 0 && !report_progress(reader->bytes_read(), size))
+            break; // そこまでの分は残す
+        if (!key || key_column >= row.size()) continue;
+        const auto it = plan.matches.find(match_key(*key, row[key_column]));
+        if (it == plan.matches.end() || it->second.rows != 1 || it->second.repeated) continue;
+        const int id = it->second.record_id;
+        const Record *r = id ? record_by_id(id) : nullptr;
+        if (id && !r) {
+            if (error) *error = "Read error";
+            return false;
+        }
+        changes.clear();
+        for (size_t c = 0; c < ids.size() && c < row.size(); ++c) {
+            if (!ids[c]) continue;
+            const Field *f = field_by_id(ids[c]);
+            if (!r) {
+                if (!normalize_value(*f, row[c], out)) out = trim(row[c]); // 変換できなければ原文のまま
+                if (!out.empty()) changes.push_back({f->id, out});
+            } else if (c != key_column) {
+                const CellChange change = cell_change(*f, value(*r, f->id), row[c], out);
+                if (change == CellChange::Set || change == CellChange::Clear) changes.push_back({f->id, out});
+            }
+        }
+        if (r && changes.empty()) continue;
+        const int target = r ? id : add_record().id;
+        for (const auto &change : changes)
+            if (const Record *t = record_by_id(target)) set_raw(*t, change.first, change.second);
+        ++(r ? updated : added);
+    }
+    return true;
 }
 
 // ---- 初期データ -----------------------------------------------------------

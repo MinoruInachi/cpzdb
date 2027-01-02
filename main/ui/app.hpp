@@ -65,7 +65,13 @@ private:
     void remember_last();
     void create_database(const std::string &title, Database db);
     void prompt_new_database();
-    void choose_csv(bool into_current);
+    enum class CsvImport { NewDatabase, Append, Update };
+    void choose_csv(CsvImport how);
+    void import_csv_new(const std::string &name);
+    void import_csv_append(const std::string &name);
+    void choose_csv_key(const std::string &name);
+    void preview_csv_update(const std::string &name, int key_field);
+    void apply_csv_update(const std::string &name, const CsvUpdatePlan &plan);
     void export_csv(bool view_only);
     std::string sanitize_filename(const std::string &title) const;
     bool db_exists(const std::string &stem) const; // .cdx か .cdb がある
@@ -191,6 +197,7 @@ private:
     bool polling_cancellable_ = false;
     bool cancel_requested_ = false;    // Esc で中断を求められた
     bool view_incomplete_ = false;     // ids_ は中断したため抽出・並べ替えをしていない
+    int csv_key_field_ = 0; // 前回の CSV の更新で使ったキー (次に選ぶときの初期値)
     bool has_db_ = false;
     Mode mode_ = Mode::Files;
     Mode clips_return_ = Mode::List;

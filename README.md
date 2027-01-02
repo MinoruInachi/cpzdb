@@ -21,7 +21,7 @@ Start it from the CardputerZero launcher (APPLaunch) as "CPZDB".
 | Totals (count, sum, average, min, max; subtotals by group or month) | `T` (list and card), then `G` to group |
 | Add, duplicate and delete records | `A` / `P` / `D` |
 | Undo / redo changes to records | `U` / `Shift+U` (list and card) |
-| Exchange with other formats | CSV import (new database / append) and export (view / all fields) |
+| Exchange with other formats | CSV import (new database / append / update by key) and export (view / all fields) |
 | Multiple database files | File list (`O`): create, open, delete (to the trash), restore |
 | Automatic daily backups | File list (`O`), then `B` |
 
@@ -197,6 +197,27 @@ Data is stored in `~/cpzdb/` (change it with the `CPZDB_DIR` environment variabl
 CSV import treats the first line as headers and fills fields with the same names.
 For new fields, the type is guessed from the contents: date / number / note (contains line breaks) / text.
 
+### Updating from a CSV file
+
+To bring back a CSV file that you exported and edited in a spreadsheet, use "Import CSV (update by key)"
+in the menu (`M`). Choose the file, then the key field that identifies a record (a product number, for
+example). Records with the same key are updated and the other rows are added as new records. The key can
+be a text, number, date or time field.
+
+Before anything changes, the app shows how many records will be updated and added and how many values
+will be erased. Press `Enter` to import or `Esc` to cancel.
+
+- Columns and records that are not in the CSV stay as they are. Deleting a row in the CSV does not delete the record.
+- **A blank cell erases the current value.** To leave a field alone, remove its whole column from the CSV.
+- A cell that does not fit the field's type (text in a number column, for example) leaves the current value.
+- Rows are skipped if the key is blank, if the same key is on two or more rows of the CSV, or if two or
+  more records have that key. The numbers of the first 10 skipped rows are shown (the header is row 1).
+- Keys match regardless of upper or lower case and full or half width, and the numbers `1` and `1.0` are
+  the same key. If a spreadsheet has turned `007` into `7`, a text key no longer matches; suspect this
+  when the "Add" count is higher than you expect.
+- The import cannot be undone, but the app makes a backup just before it, which you can restore with `B`
+  (see "Backups" below).
+
 ### Trash
 
 `D` in the file list moves the database file to the trash instead of erasing it. `T` in the file
@@ -213,6 +234,8 @@ or choose "Empty trash" at the end of the list.
 
 Before the first change of each day is saved, the app copies the database file as it was, so that
 you can go back after a mistake such as a wrong CSV import. The last 5 copies of each database are kept.
+Updating from a CSV file makes another copy just before it starts, even if there is already one from
+that day. At most two copies are kept per day: the first and the latest.
 
 `B` in the file list shows the backups of the selected database, newest first. Press `Enter` on one
 to restore it or delete it. Restoring makes a new file (`Books_2.cdx`) and leaves both the current
@@ -237,7 +260,7 @@ There are two formats, told apart by the file extension. When a file is opened, 
     - When something takes longer than 0.3 seconds, a "Working... N%" box shows the progress. Esc cancels it:
       - filter / sort: the view shows all records unsorted, with a message
       - search, CSV export, smart clip "all", format conversion: nothing is written and nothing changes
-      - CSV import: records imported so far are kept (cancelling while guessing field types imports nothing)
+      - CSV import: records imported so far are kept (cancelling while guessing field types imports nothing); for an update by key, import the file again to do the rest
       - saving (including compaction) and changing a field's type cannot be cancelled, because stopping halfway would leave the data inconsistent
     - CSV import reads the file a row at a time (once to guess the field types, once to import) and writes records out as it goes, so the CSV can be larger than memory.
   - Old chunks pile up, so when they outweigh the live data the file is rewritten (compacted).
