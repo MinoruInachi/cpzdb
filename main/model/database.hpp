@@ -80,6 +80,7 @@ struct Field
     int width = 10;                   // 一覧表示の既定列幅 (半角文字数)
     std::vector<std::string> options; // Radio の選択肢 / Category の候補
     int decimals = -1;                // Number の小数桁数 (-1 は入力どおり)
+    std::string default_value;        // 新規レコードに入れる値。normalize_default() の形 (空ならなし)
     FormPos form;                     // custom_form のときのフォーム上の配置
 };
 
@@ -122,6 +123,14 @@ struct Clip
 // 入力文字列を型に合わせて正規化する。失敗時は false と error。
 bool normalize_value(const Field &field, const std::string &input, std::string &out,
                      std::string *error = nullptr);
+// 新規レコードの初期値の入力を検査して、覚えておく形にする。today / now / +7 のような日によって
+// 変わるものはそのまま残し、それ以外は normalize_value() と同じ。空なら初期値なし。
+bool normalize_default(const Field &field, const std::string &input, std::string &out,
+                       std::string *error = nullptr);
+// 今レコードを作るときに入れる値。選択肢から消えたものなど、今の型に合わない初期値なら空。
+std::string initial_value(const Field &field);
+// 型を old_type から変えた後に、初期値も新しい型に合わせる。合わなければ消して false。
+bool convert_default(Field &field, FieldType old_type);
 // 一覧/カードでの表示用文字列
 std::string display_value(const Field &field, const std::string &raw);
 // 並べ替え用比較 (<0, 0, >0)。空値は常に先頭。
@@ -243,6 +252,7 @@ public:
     size_t record_count() const { return order_.size(); }
     const std::vector<int> &record_ids() const { return order_; } // 並び順
     const Record &add_record();
+    int add_record_with_defaults(); // フィールドの初期値を入れて追加する。戻り値は id
     const Record *record_by_id(int id) const;
     int duplicate_record(int id); // 新しいレコード id、失敗時 0
     bool remove_record(int id);

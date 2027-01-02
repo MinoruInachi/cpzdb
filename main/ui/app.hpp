@@ -78,6 +78,7 @@ private:
     void add_record();
     void duplicate_record();
     void delete_record();
+    bool is_blank_new_record(int record_id) const; // 空のまま、または初期値だけで何も入力していない
     void drop_blank_record(int record_id);
     void undo(bool redo); // true ならやり直し
     void after_remove(int record_id, int view_index); // 消した後の一覧・カードの選択を直す
@@ -140,6 +141,7 @@ private:
     void add_field_prompt();
     void delete_field();
     void edit_field_prop(int prop);
+    void edit_default_value(const Field &field);
     void change_field_type(Field &field, FieldType type);
     void edit_options(Field &field, bool then_back);
 
@@ -200,6 +202,8 @@ private:
     int hscroll_ = 0;       // 一覧の先頭列
     int card_id_ = 0;
     int card_sel_ = 0;
+    int new_id_ = 0;           // 追加してカードを開いたままのレコード
+    bool new_entered_ = false; // new_id_ の項目を 1 つでも確定した (初期値のままの確定も含む)
     bool entry_mode_ = false; // 新規入力中 (Enter で次の項目へ)
     int design_sel_ = 0;
     int prop_field_id_ = 0;

@@ -1642,6 +1642,130 @@ static void test_backup_hook()
     }
 }
 
+static void test_defaults()
+{
+    auto norm_default = [](FieldType type, const std::string &in) {
+        Field f;
+        f.type = type;
+        f.options = {"High", "Medium", "Low"};
+        std::string out;
+        return normalize_default(f, in, out) ? out : std::string("<error>");
+    };
+    // 日によって変わる書き方はそのまま、それ以外は正規化した値を覚える
+    for (const char *s : {"today", " T ", "今日", "ｔｏｄａｙ"}) CHECK_EQ(norm_default(FieldType::Date, s), std::string("today"));
+    for (const char *s : {"now", "N", "今"}) CHECK_EQ(norm_default(FieldType::Time, s), std::string("now"));
+    CHECK_EQ(norm_default(FieldType::Date, "+7"), std::string("+7"));
+    CHECK_EQ(norm_default(FieldType::Date, "＋７"), std::string("+7"));
+    CHECK_EQ(norm_default(FieldType::Date, "-1"), std::string("-1"));
+    CHECK_EQ(norm_default(FieldType::Date, "2026/1/2"), std::string("2026-01-02"));
+    CHECK_EQ(norm_default(FieldType::Date, "soon"), std::string("<error>"));
+    CHECK_EQ(norm_default(FieldType::Date, "  "), std::string(""));
+    CHECK_EQ(norm_default(FieldType::Time, "1:30pm"), std::string("13:30"));
+    CHECK_EQ(norm_default(FieldType::Number, "1,000"), std::string("1000"));
+    CHECK_EQ(norm_default(FieldType::Number, "x"), std::string("<error>"));
+    CHECK_EQ(norm_default(FieldType::Text, "today"), std::string("today"));
+    CHECK_EQ(norm_default(FieldType::Radio, "med"), std::string("Medium"));
+    CHECK_EQ(norm_default(FieldType::Category, "high; other"), std::string("High;other"));
+    CHECK_EQ(norm_default(FieldType::Check, "yes"), std::string("1"));
+    CHECK_EQ(norm_default(FieldType::Note, "a\r\nb"), std::string("a\nb"));
+
+    Database db = make_sample_database();
+    const std::string without = db.to_json();
+    CHECK(without.find("\"default\"") == std::string::npos); // 使わなければファイルの中身は以前と同じ
+    auto field = [&](const char *name) -> Field & { return *db.field_by_id(db.field_by_name(name)->id); };
+    field("Published").default_value = "+1";
+    field("Genre").default_value = "Essay;Poetry";
+    field("Price").default_value = "500";
+    field("Price").decimals = 2;
+    field("Read").default_value = "1";
+    field("Rating").default_value = "★★★";
+    const int time = db.add_field("At", FieldType::Time).id;
+    db.field_by_id(time)->default_value = "now";
+
+    std::string today, tomorrow, before = now_time_string();
+    const int id = db.add_record_with_defaults();
+    CHECK(normalize_value(field("Published"), "+1", tomorrow));
+    auto get = [&](int record, const char *name) { return db.value(*db.record_by_id(record), field(name).id); };
+    CHECK_EQ(get(id, "Published"), tomorrow);
+    CHECK_EQ(get(id, "Genre"), std::string("Essay;Poetry"));
+    CHECK_EQ(get(id, "Price"), std::string("500.00"));
+    CHECK_EQ(get(id, "Read"), std::string("1"));
+    CHECK_EQ(get(id, "Rating"), std::string("★★★"));
+    CHECK(get(id, "At") == before || get(id, "At") == now_time_string());
+    CHECK_EQ(db.record_by_id(id)->values.size(), size_t(6)); // 初期値のない項目は空
+    // 取り込みや、初期値を使わない追加には入らない
+    CHECK(db.record_by_id(db.add_record().id)->values.empty());
+
+    // 追加を取り消して、やり直すと初期値も戻る
+    UndoHistory h;
+    UndoHistory::Step step;
+    const int second = db.add_record_with_defaults();
+    h.note_added(second);
+    CHECK(h.last_is_add(second));
+    CHECK(!h.last_is_add(id));
+    h.note_change(db, second, field("Title").id, "x");
+    db.set_raw(*db.record_by_id(second), field("Title").id, "x");
+    CHECK(!h.last_is_add(second));
+    CHECK(h.undo(db, step));
+    CHECK(h.last_is_add(second));
+    h.note_drop_blank(db, second); // 何も入力していないので取り消す
+    CHECK(db.remove_record(second));
+    CHECK(h.redo(db, step));
+    CHECK_EQ(get(second, "Genre"), std::string("Essay;Poetry"));
+    CHECK_EQ(get(second, "Title"), std::string(""));
+    CHECK(h.redo(db, step));
+    CHECK_EQ(get(second, "Title"), std::string("x"));
+
+    // 選択肢から消えた初期値は使わない。戻せばまた使う
+    field("Rating").options = {"A", "B"};
+    CHECK_EQ(initial_value(field("Rating")), std::string(""));
+    field("Rating").options = {"★★★"};
+    CHECK_EQ(initial_value(field("Rating")), std::string("★★★"));
+
+    // 保存して読み直しても残る (どちらの形式でも)
+    for (FileFormat format : {FileFormat::Json, FileFormat::Indexed}) {
+        const std::string path = temp_path();
+        std::string err;
+        Database copy;
+        CHECK(copy.from_json(db.to_json(), &err));
+        {
+            DbStorage st;
+            CHECK(st.create(path, copy, format, &err));
+            CHECK(!st.has_changes(copy));
+            copy.fields[0].default_value = "New \"book\"";
+            CHECK(st.has_changes(copy));
+            CHECK(st.save(copy, &err));
+        }
+        DbStorage st;
+        Database back;
+        CHECK(st.open(path, back, &err));
+        for (size_t i = 0; i < db.fields.size(); ++i)
+            CHECK_EQ(back.fields[i].default_value, i ? db.fields[i].default_value : std::string("New \"book\""));
+        const int added = back.add_record_with_defaults();
+        CHECK(st.save(back, &err));
+        CHECK_EQ(back.value(*back.record_by_id(added), back.fields[0].id), std::string("New \"book\""));
+        st.close();
+        std::remove(path.c_str());
+    }
+
+    // 型の変更: 新しい型で読めれば変換し、読めなければ消す
+    auto convert = [](FieldType from, const std::string &value, FieldType to, bool expect_ok) {
+        Field f;
+        f.type = to;
+        f.default_value = value;
+        f.options = {"High", "Low"};
+        CHECK_EQ(convert_default(f, from), expect_ok);
+        return f.default_value;
+    };
+    CHECK_EQ(convert(FieldType::Date, "today", FieldType::Text, false), std::string(""));
+    CHECK_EQ(convert(FieldType::Date, "+7", FieldType::Number, false), std::string(""));
+    CHECK_EQ(convert(FieldType::Date, "2026-01-02", FieldType::Text, true), std::string("2026-01-02"));
+    CHECK_EQ(convert(FieldType::Text, "today", FieldType::Date, true), std::string("today"));
+    CHECK_EQ(convert(FieldType::Text, "abc", FieldType::Number, false), std::string(""));
+    CHECK_EQ(convert(FieldType::Text, "high", FieldType::Radio, true), std::string("High"));
+    CHECK_EQ(convert(FieldType::Text, "", FieldType::Number, true), std::string(""));
+}
+
 static std::string group_dump(const Database &db, const Totals &t, int group_field)
 {
     std::string out;
@@ -1816,6 +1940,7 @@ int main()
     test_trash();
     test_backup();
     test_backup_hook();
+    test_defaults();
     test_totals();
     test_totals_large();
     test_storage_json_compat();

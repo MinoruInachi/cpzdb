@@ -38,6 +38,12 @@ public:
     bool undo(Database &db, Step &out);
     bool redo(Database &db, Step &out);
 
+    // 最後の操作がこのレコードの追加か (追加してから何も変えていない、または変更をすべて取り消した)
+    bool last_is_add(int record_id) const
+    {
+        return !undo_.empty() && undo_.back().action == Action::Add && undo_.back().record_id == record_id;
+    }
+
     void clear();
     size_t size() const { return undo_.size(); }
     size_t redo_size() const { return redo_.size(); }

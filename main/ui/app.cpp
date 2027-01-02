@@ -163,6 +163,10 @@ const char *kHelp =
     " Date: 2026-12-31, 12/31, today, +7, -1\n"
     " Time: 13:30, 1330, 1:30pm, now\n"
     " Category: Space to pick, Enter to accept\n"
+    " Default values for new records: Design, Enter\n"
+    "   on a field, Default (today, +7 and now are\n"
+    "   worked out when you add). Esc before you\n"
+    "   enter anything cancels the new record.\n"
     "\n"
     "■ View filter examples\n"
     " [Author] = Nat*      wildcards * ?\n"
@@ -274,8 +278,7 @@ DbApp::~DbApp()
 {
     // カード表示のまま終了したときも、何も入力していない新規レコードは残さない
     if (has_db_ && mode_ == Mode::Card) {
-        const Record *r = db_.record_by_id(card_id_);
-        if (r && r->values.empty()) {
+        if (is_blank_new_record(card_id_)) {
             db_.remove_record(card_id_);
             store_.save(db_);
         }
@@ -617,6 +620,7 @@ bool DbApp::open_file(const std::string &path, bool quiet)
     }
     db_ = std::move(db);
     undo_.clear();
+    new_id_ = 0;
     db_.progress_hook = [this](uint64_t done, uint64_t total, bool cancellable) {
         return show_progress(done, total, cancellable);
     };
@@ -856,13 +860,21 @@ void DbApp::add_record()
         return;
     }
     if (mode_ == Mode::Card) drop_blank_record(card_id_);
-    const int id = db_.add_record().id;
+    const int id = db_.add_record_with_defaults();
     undo_.note_added(id);
+    // 初期値が入っていれば保存しておく (空のレコードは、何か入力するまで保存しない)
+    const Record *r = db_.record_by_id(id);
+    if (r && !r->values.empty()) save();
     refresh_record(id);
     entry_mode_ = true;
     open_card(id);
+    new_id_ = id;
+    new_entered_ = false;
     card_sel_ = 0;
-    edit_field(0);
+    const Field &first = db_.fields[0];
+    // チェックの編集は切り替えなので、初期値を打ち消さないよう、選ぶだけにする
+    if (first.type == FieldType::Check && !first.default_value.empty()) entry_mode_ = false;
+    else edit_field(0);
 }
 
 void DbApp::duplicate_record()
@@ -872,6 +884,7 @@ void DbApp::duplicate_record()
     const int copy = db_.duplicate_record(id);
     if (!copy) return;
     undo_.note_added(copy, true);
+    new_id_ = 0; // 写し元にしたレコードは、入力していなくても残す
     save();
     refresh_record(copy);
     if (mode_ == Mode::Card) card_id_ = copy;
@@ -919,6 +932,8 @@ void DbApp::undo(bool redo)
         return;
     }
     entry_mode_ = false;
+    // 入力をすべて取り消したら、追加した直後と同じ扱いに戻す
+    if (step.record_id == new_id_) new_entered_ = redo || !undo_.last_is_add(new_id_);
     const Field *field = db_.field_by_id(step.field_id);
     std::string message = redo ? "Redone: " : "Undone: ";
     switch (step.action) {
@@ -948,10 +963,20 @@ void DbApp::undo(bool redo)
     save(); // 失敗したらそのメッセージを出す
 }
 
-void DbApp::drop_blank_record(int record_id)
+bool DbApp::is_blank_new_record(int record_id) const
 {
     const Record *r = db_.record_by_id(record_id);
-    if (r && r->values.empty()) {
+    return r && (r->values.empty() || (record_id == new_id_ && !new_entered_));
+}
+
+// カードから離れるときに呼ぶ
+void DbApp::drop_blank_record(int record_id)
+{
+    const bool drop = is_blank_new_record(record_id);
+    new_id_ = 0;
+    if (drop) {
+        const Record *r = db_.record_by_id(record_id);
+        if (r && !r->values.empty()) flash("New record cancelled (nothing entered)");
         undo_.note_drop_blank(db_, record_id);
         db_.remove_record(record_id);
         save();
@@ -1119,6 +1144,7 @@ void DbApp::open_card(int record_id)
 {
     if (!db_.record_by_id(record_id)) return;
     card_id_ = record_id;
+    new_id_ = 0;
     card_sel_ = std::clamp(card_sel_, 0, std::max(0, static_cast<int>(db_.fields.size()) - 1));
     set_mode(Mode::Card);
 }
@@ -1130,6 +1156,7 @@ void DbApp::commit_field(int field_index, const std::string &raw)
     const int field_id = db_.fields[static_cast<size_t>(field_index)].id;
     undo_.note_change(db_, card_id_, field_id, raw);
     db_.set_raw(*r, field_id, raw);
+    if (card_id_ == new_id_) new_entered_ = true;
     save();
     refresh_record(card_id_);
 }
@@ -1397,6 +1424,7 @@ void DbApp::change_field_type(Field &field, FieldType type)
     // 途中でやめると値の型が混ざるので中断させない
     const Database::NoCancelScope no_cancel(db_);
     undo_.clear(); // 前の型の値を戻さない
+    const FieldType old_type = field.type;
     field.type = type;
     if (type != FieldType::Note) field.form.h = 1;
     // ラジオ/カテゴリにしたときは既存の値を選択肢にする
@@ -1409,6 +1437,7 @@ void DbApp::change_field_type(Field &field, FieldType type)
             return field.options.size() < 32;
         });
     }
+    const bool default_ok = convert_default(field, old_type);
     int failed = 0;
     // 1 件ずつ読んで直す。変えたレコードが溜まると途中で書き出される (flush_hook)。
     db_.for_each_record([&](const Record &r) {
@@ -1422,7 +1451,7 @@ void DbApp::change_field_type(Field &field, FieldType type)
     save();
     refresh_ids();
     if (failed) flash(std::to_string(failed) + " values could not be converted (kept as is)", true);
-    else flash("Type changed to " + std::string(field_type_name(type)));
+    else flash("Type changed to " + std::string(field_type_name(type)) + (default_ok ? "" : " (default cleared)"));
 }
 
 void DbApp::edit_options(Field &field, bool)
@@ -1446,10 +1475,93 @@ void DbApp::edit_options(Field &field, bool)
     p.set_note("e.g. High;Mid;Low");
 }
 
+namespace {
+
+// 種類ごとの設定 (選択肢・小数桁数) の行があるか。初期値の行はその次。
+bool has_type_prop(FieldType type)
+{
+    return type == FieldType::Radio || type == FieldType::Category || type == FieldType::Number;
+}
+
+int default_prop(FieldType type)
+{
+    return has_type_prop(type) ? 4 : 3;
+}
+
+} // namespace
+
+void DbApp::edit_default_value(const Field &f)
+{
+    const Field field = f;
+    const std::string title = "Default for \"" + field.name + "\"";
+    auto commit = [this, id = field.id](const std::string &text, std::string *error) {
+        Field *target = db_.field_by_id(id);
+        if (!target) return true;
+        std::string out;
+        if (!normalize_default(*target, text, out, error)) return false;
+        target->default_value = out;
+        save();
+        return true;
+    };
+    std::vector<MenuItem> items;
+    switch (field.type) {
+    case FieldType::Check:
+        modals_->push<MenuModal>(title, std::vector<MenuItem>{{"(none)", ""}, {"Checked", ""}},
+                                 [commit](int index) { commit(index ? "1" : "", nullptr); },
+                                 field.default_value.empty() ? 0 : 1);
+        return;
+    case FieldType::Radio: {
+        int selected = 0;
+        items.push_back({"(none)", ""});
+        for (const std::string &o : field.options) {
+            if (o == field.default_value) selected = static_cast<int>(items.size());
+            items.push_back({o, ""});
+        }
+        modals_->push<MenuModal>(title, items, [commit, items](int index) {
+            commit(index ? items[static_cast<size_t>(index)].label : "", nullptr);
+        }, selected);
+        return;
+    }
+    case FieldType::Category: {
+        const std::vector<std::string> current = split_categories(field.default_value);
+        std::vector<std::string> names = field.options;
+        for (const std::string &c : current)
+            if (std::find(names.begin(), names.end(), c) == names.end()) names.push_back(c);
+        if (names.empty()) break; // 候補がなければ入力してもらう
+        for (const std::string &n : names)
+            items.push_back({n, "", std::find(current.begin(), current.end(), n) != current.end()});
+        modals_->push<MenuModal>("Default (Space:Pick Enter:OK)", items,
+                                 [commit, names](const std::vector<bool> &checked) {
+            std::vector<std::string> chosen;
+            for (size_t i = 0; i < names.size(); ++i)
+                if (checked[i]) chosen.push_back(names[i]);
+            commit(join_categories(chosen), nullptr);
+        });
+        return;
+    }
+    case FieldType::Note:
+        modals_->push<EditorModal>(title, field.default_value,
+                                   [commit](const std::string &text) { commit(text, nullptr); });
+        return;
+    default: break;
+    }
+    auto &prompt = modals_->push<PromptModal>(title, field.default_value,
+                                              [commit](const std::string &text, std::string &error) {
+        return commit(text, &error);
+    }, field.type == FieldType::Text || field.type == FieldType::Category);
+    if (field.type == FieldType::Date) prompt.set_note("today, +7, -1 or a date  (blank: no default)");
+    else if (field.type == FieldType::Time) prompt.set_note("now or a time  (blank: no default)");
+    else prompt.set_note("Put in new records  (blank: no default)");
+}
+
 void DbApp::edit_field_prop(int prop)
 {
     Field *field = db_.field_by_id(prop_field_id_);
     if (!field) return;
+    if (prop == default_prop(field->type)) {
+        edit_default_value(*field);
+        return;
+    }
     const int id = field->id;
     switch (prop) {
     case 0:
@@ -1693,8 +1805,7 @@ void DbApp::key_field_props(const Key &key)
         set_mode(Mode::Design);
         return;
     }
-    const bool has_extra = f->type == FieldType::Radio || f->type == FieldType::Category || f->type == FieldType::Number;
-    const int n = has_extra ? 4 : 3;
+    const int n = default_prop(f->type) + 1;
     if (key.nav == KEY_UP) prop_sel_ = std::max(0, prop_sel_ - 1);
     else if (key.nav == KEY_DOWN) prop_sel_ = std::min(n - 1, prop_sel_ + 1);
     else if (key.repeat) return;
@@ -1964,7 +2075,9 @@ void DbApp::render_card()
     const int index = view_index_of(card_id_);
     const std::string pos = index < 0 ? "New/not in view" : std::to_string(index + 1) + "/" + std::to_string(ids_.size());
     panel_.set_header({{"Card", 60}, {pos, 0}}, db_.view().name);
-    const std::string hint = entry_mode_ ? "New record  Esc:Finish" : "Ent:Edit Spc:Toggle ←→:Prev/Next A:Add Esc:List";
+    std::string hint = "Ent:Edit Spc:Toggle ←→:Prev/Next A:Add Esc:List";
+    if (entry_mode_) hint = "New record  Esc:Finish";
+    else if (is_blank_new_record(card_id_)) hint = "New record  Ent:Edit Spc:Toggle Esc:Cancel";
     if (db_.custom_form) {
         panel_.set_rows(0, [](int) { return Row{}; }, -1);
         if (card_sel_ >= 0 && card_sel_ < static_cast<int>(db_.fields.size())) {
@@ -2017,6 +2130,15 @@ void DbApp::render_field_props()
     } else if (f->type == FieldType::Number) {
         rows.push_back({{"Decimals", 90}, {f->decimals < 0 ? "as typed" : std::to_string(f->decimals), 0}});
     }
+    std::string def = "(none)";
+    if (f->type == FieldType::Check && !f->default_value.empty()) def = "checked";
+    else if (!f->default_value.empty()) {
+        // today などは、そのままの形で見せる
+        def = f->type == FieldType::Date || f->type == FieldType::Time ? f->default_value
+                                                                       : display_value(*f, f->default_value);
+        if (initial_value(*f).empty()) def += "  (not valid now)"; // 選択肢から消したものなど
+    }
+    rows.push_back({{"Default", 90}, {def, 0}});
     prop_sel_ = std::min(prop_sel_, static_cast<int>(rows.size()) - 1);
     panel_.set_rows(rows, prop_sel_, 1);
     panel_.set_hint("Ent:Change  Esc:Field list");

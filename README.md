@@ -8,6 +8,7 @@ Start it from the CardputerZero launcher (APPLaunch) as "CPZDB".
 | Feature | How |
 |---|---|
 | Design your own form (add, delete, reorder and rename fields) | Field design screen (`G`) |
+| Default values for new records (today's date, etc.) | `Enter` on the field design screen, then "Default" |
 | Free placement of fields on the form, fixed text, boxes and lines | Form layout screen (`L` on the design screen, or the menu) |
 | Field types | Text / Number / Date / Time / Check / Radio / Category / Note |
 | List view and card (form) view | `Enter` in the list; `Esc` / `Tab` on the card |
@@ -145,6 +146,19 @@ by text, category, radio and check fields, and by dates (per month, year or day)
 - Number: `1,234.5` (full-width digits are accepted). The number of decimals can be set in the field settings.
 - Check: toggle with `Space` (`y` / `n` also work)
 - Category: select several candidates with `Space`. "Type in…" accepts free input separated by `;`.
+
+### Default values
+
+Each field can have a value that is filled in when you add a record with `A`. On the field
+design screen (`G`), press `Enter` on a field and choose "Default". Leave it blank for no default.
+
+- `today`, `+7` and `-1` for dates and `now` for times are worked out when the record is added.
+  A date such as `12/31` is fixed to the year in which you set it.
+- Notes can have a default too, which is handy as a template for a diary or a checklist.
+- If you go back to the list with `Esc` without confirming any field, the new record is cancelled.
+  To keep a record with just its defaults, confirm any one field with `Enter`.
+- Defaults are used only when adding with `A`, not for existing records, duplicates or CSV import.
+- Changing a field's type converts its default as well, or clears it if it does not fit.
 
 ## View filters
 

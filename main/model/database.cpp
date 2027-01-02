@@ -548,6 +548,52 @@ bool normalize_value(const Field &field, const std::string &input, std::string &
     }
 }
 
+namespace {
+
+// 日付の today / +7、時刻の now など、使うたびに値が変わる書き方か。変わるなら out に覚える形を入れる。
+bool relative_default(FieldType type, const std::string &input, std::string &out)
+{
+    if (type != FieldType::Date && type != FieldType::Time) return false;
+    const std::string s = trim(to_halfwidth(input));
+    if (s.empty()) return false;
+    const size_t digits = s.find_first_of("0123456789");
+    if (digits == std::string::npos) { // today, t, 今日 / now, n, 今
+        out = type == FieldType::Date ? "today" : "now";
+        return true;
+    }
+    if (type != FieldType::Date || (s[0] != '+' && s[0] != '-')) return false;
+    if (s.find_first_not_of("0123456789", 1) != std::string::npos) return false;
+    out = s;
+    return true;
+}
+
+} // namespace
+
+bool normalize_default(const Field &field, const std::string &input, std::string &out, std::string *error)
+{
+    std::string value, relative;
+    if (!normalize_value(field, input, value, error)) return false;
+    out = !value.empty() && relative_default(field.type, input, relative) ? relative : value;
+    return true;
+}
+
+std::string initial_value(const Field &field)
+{
+    std::string out;
+    return !field.default_value.empty() && normalize_value(field, field.default_value, out) ? out : std::string();
+}
+
+bool convert_default(Field &field, FieldType old_type)
+{
+    if (field.default_value.empty() || field.type == old_type) return true;
+    std::string out;
+    // "today" や "+7" は、ほかの型では同じ意味にならない
+    const bool ok = !relative_default(old_type, field.default_value, out) &&
+                    normalize_default(field, field.default_value, out);
+    field.default_value = ok ? out : std::string();
+    return !field.default_value.empty();
+}
+
 std::string display_value(const Field &field, const std::string &raw)
 {
     switch (field.type) {
@@ -907,6 +953,17 @@ const Record &Database::add_record()
     }
     maybe_flush(); // 書き出してもキャッシュには残る (いちばん最近使ったので追い出されない)
     return cache_.at(copy.id).record;
+}
+
+int Database::add_record_with_defaults()
+{
+    const int id = add_record().id;
+    for (const Field &f : fields) {
+        const std::string v = initial_value(f);
+        if (v.empty()) continue;
+        if (const Record *r = record_by_id(id)) set_raw(*r, f.id, v);
+    }
+    return id;
 }
 
 const Record *Database::record_by_id(int id) const
@@ -1378,6 +1435,7 @@ std::string Database::to_json(bool with_records) const
             jf.set("options", opts);
         }
         if (f.decimals >= 0) jf.set("decimals", f.decimals);
+        if (!f.default_value.empty()) jf.set("default", f.default_value);
         if (custom_form) {
             Json jp = Json::object();
             jp.set("x", f.form.x);
@@ -1488,6 +1546,7 @@ bool Database::from_json(const std::string &text, std::string *error)
         f.width = std::clamp(jf.get("width").as_int(10), 1, 80);
         for (const auto &o : jf.get("options").items()) f.options.push_back(o.as_string());
         f.decimals = jf.has("decimals") ? jf.get("decimals").as_int(-1) : -1;
+        f.default_value = jf.get("default").as_string();
         if (jf.has("form")) {
             const Json &jp = jf.get("form");
             f.form = FormPos{jp.get("x").as_int(0), jp.get("y").as_int(0), jp.get("lw").as_int(0),
