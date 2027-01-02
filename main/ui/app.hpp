@@ -5,6 +5,7 @@
 #include "backup.hpp"
 #include "database.hpp"
 #include "storage.hpp"
+#include "totals.hpp"
 #include "trash.hpp"
 #include "ui_app_page.hpp"
 #include "undo.hpp"
@@ -30,7 +31,7 @@ public:
     const char *mode_name() const;
 
 private:
-    enum class Mode { Files, List, Card, Design, FieldProps, ViewProps, Columns, Clips, Form };
+    enum class Mode { Files, List, Card, Design, FieldProps, ViewProps, Columns, Clips, Form, Totals };
 
     // ---- 共通 ----
     static void keyboard_cb(lv_event_t *event);
@@ -126,6 +127,15 @@ private:
     void edit_sort_key(int key_index);
     void edit_filter();
 
+    // ---- 集計 : totals_view.cpp ----
+    void open_totals();
+    void close_totals();
+    void choose_totals_group();
+    bool group_totals(int field_id, const GroupBy &group);
+    void show_totals_table(bool grouped);
+    const Field *totals_row_field(int row) const; // 全体の集計の行のフィールド。レコード数の行なら null
+    std::string totals_title() const;
+
     // ---- デザイン ----
     void add_field_prompt();
     void delete_field();
@@ -143,6 +153,7 @@ private:
     void key_view_props(const Key &key);
     void key_columns(const Key &key);
     void key_clips(const Key &key);
+    void key_totals(const Key &key);
 
     // ---- 描画 (モード別) ----
     void render_files();
@@ -155,6 +166,7 @@ private:
     void render_view_props();
     void render_columns();
     void render_clips();
+    void render_totals();
 
     Fonts fonts_;
     RowPanel panel_;
@@ -198,6 +210,26 @@ private:
     int form_sel_ = 0;          // フォーム設計で選んでいる項目
     int form_top_ = 0;          // フォームの先頭に表示している行
     Mode form_return_ = Mode::Design;
+
+    // 集計の表の列。幅は全部の行の値が切れずに入る大きさにする
+    enum class TotalsColumn { Name, Records, Count, Sum, Average, Min, Max };
+    struct TotalsColumnSpec
+    {
+        TotalsColumn kind;
+        std::string title;
+        int width; // px
+    };
+    std::string totals_cell(TotalsColumn column, int row) const;
+    Totals totals_;        // ビュー全体。fields は集計できるフィールドすべて
+    Totals totals_groups_; // グループ別。fields は totals_field_ だけ
+    bool totals_grouped_ = false;
+    GroupBy totals_group_;  // グループ別のときの分け方 (次に選ぶときの初期値にもする)
+    int totals_field_ = 0;  // グループ別で集計しているフィールドの id。0 ならレコード数だけ
+    std::vector<TotalsColumnSpec> totals_columns_;
+    int totals_sel_ = 0;
+    int totals_overall_sel_ = 0; // グループ別から戻ったときに選ぶ行
+    int totals_scroll_ = 0;      // 名前の次に表示する列
+    Mode totals_return_ = Mode::List;
     std::vector<std::string> files_;
     int files_sel_ = 0;
     std::string find_text_;

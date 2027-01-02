@@ -130,6 +130,10 @@ int compare_values(const Field &field, const std::string &a, const std::string &
 // 複数を連結しても前の値の比較が優先されるよう、終端付きで符号化する。descending なら順を逆にする。
 void append_sort_key(std::string &out, const Field &field, const std::string &raw, bool descending = false);
 
+// 数値の読み取り (桁区切り・全角も可) と書式化 (decimals が負なら有効数字 15 桁まで)
+bool parse_number(const std::string &input, double &out);
+std::string format_number(double v, int decimals);
+
 std::vector<std::string> split_categories(const std::string &value);
 std::string join_categories(const std::vector<std::string> &values);
 

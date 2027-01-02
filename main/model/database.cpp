@@ -298,6 +298,8 @@ bool normalize_time(const std::string &input, std::string &out, std::string *err
     return true;
 }
 
+} // namespace
+
 std::string format_number(double v, int decimals)
 {
     char buf[64];
@@ -319,8 +321,6 @@ bool parse_number(const std::string &input, double &out)
     out = std::strtod(s.c_str(), &end);
     return end && *end == '\0' && errno == 0 && std::isfinite(out);
 }
-
-} // namespace
 
 std::string to_lower_ascii(const std::string &s)
 {

@@ -128,7 +128,7 @@ const char *kHelp =
     "   edit; also on card)\n"
     " V select view  E edit view\n"
     " G design fields (L there: form layout)\n"
-    " L smart clip\n"
+    " L smart clip   T totals\n"
     " O files  Q quit\n"
     "\n"
     "■ Card\n"
@@ -136,6 +136,16 @@ const char *kHelp =
     " Enter edit field\n"
     " Space toggle check / next radio option\n"
     " Tab/Esc back to list (other keys as in list)\n"
+    "\n"
+    "■ Totals (T in list or card, or Menu)\n"
+    " Count, sum, average, min and max of the\n"
+    " records in the current view.\n"
+    " G or Enter: subtotals by a field's values,\n"
+    "   or by month or year of a date\n"
+    " N next field (in subtotals)  ←→ scroll columns\n"
+    " Esc back  T back to list\n"
+    " Blank values are not counted. A record with\n"
+    " several categories is counted in each one.\n"
     "\n"
     "■ Form layout (Design > L, or Menu)\n"
     " Place fields anywhere on the card.\n"
@@ -203,6 +213,7 @@ const char *DbApp::mode_name() const
     case Mode::Columns: return "columns";
     case Mode::Clips: return "clips";
     case Mode::Form: return "form";
+    case Mode::Totals: return "totals";
     }
     return "?";
 }
@@ -316,6 +327,7 @@ void DbApp::on_keyboard(const key_item &item)
         case Mode::Columns: key_columns(key); break;
         case Mode::Clips: key_clips(key); break;
         case Mode::Form: key_form(key); break;
+        case Mode::Totals: key_totals(key); break;
         }
     }
     modals_->collect_garbage();
@@ -355,7 +367,8 @@ void DbApp::set_mode(Mode mode)
 
 void DbApp::update_title()
 {
-    const std::string title = (mode_ == Mode::Files || !has_db_ || db_.title.empty()) ? "Database" : db_.title;
+    std::string title = (mode_ == Mode::Files || !has_db_ || db_.title.empty()) ? "Database" : db_.title;
+    if (mode_ == Mode::Totals) title = totals_title();
     if (title == page_title_) return;
     set_page_title(title);
     // 標準のタイトルは欧文フォントなので、日本語が出るよう本文フォントに替える
@@ -380,6 +393,7 @@ void DbApp::render()
     case Mode::Columns: render_columns(); break;
     case Mode::Clips: render_clips(); break;
     case Mode::Form: render_form_editor(); break;
+    case Mode::Totals: render_totals(); break;
     }
 }
 
@@ -1063,6 +1077,7 @@ void DbApp::show_main_menu()
     add("Select view", "V", [this] { choose_view_menu(); });
     add("Edit view", "E", [this] { view_sel_ = 0; set_mode(Mode::ViewProps); });
     add("New view", "", [this] { new_view(); });
+    add("Totals", "T", [this] { open_totals(); });
     add("Design fields", "G", [this] { design_sel_ = 0; set_mode(Mode::Design); });
     add("Form layout", "", [this] { open_form_editor(mode_ == Mode::Card ? card_sel_ : 0); });
     add("Smart clip", "L", [this] { run_clip_menu(); });
@@ -1527,6 +1542,7 @@ bool DbApp::handle_common_record_keys(const Key &key)
         set_mode(Mode::Design);
         return true;
     case KEY_L: run_clip_menu(); return true;
+    case KEY_T: open_totals(); return true;
     case KEY_M: show_main_menu(); return true;
     case KEY_H:
     case KEY_F1: show_help(); return true;

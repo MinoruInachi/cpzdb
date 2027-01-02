@@ -5,6 +5,7 @@
 #include "filter.hpp"
 #include "json.hpp"
 #include "storage.hpp"
+#include "totals.hpp"
 #include "trash.hpp"
 #include "undo.hpp"
 
@@ -1641,6 +1642,155 @@ static void test_backup_hook()
     }
 }
 
+static std::string group_dump(const Database &db, const Totals &t, int group_field)
+{
+    std::string out;
+    const Field &by = *db.field_by_id(group_field);
+    for (const TotalRow &g : t.groups) {
+        out += group_key_text(by, g.key) + ":" + std::to_string(g.records);
+        for (size_t i = 0; i < g.fields.size(); ++i)
+            out += "/" + total_sum_text(*db.field_by_id(t.field_ids[i]), g.fields[i]);
+        out += " ";
+    }
+    return out;
+}
+
+static void test_totals()
+{
+    Database db = make_sample_database();
+    const int genre = db.field_by_name("Genre")->id, price = db.field_by_name("Price")->id;
+    const int date = db.field_by_name("Published")->id, read = db.field_by_name("Read")->id;
+    const int rating = db.field_by_name("Rating")->id, author = db.field_by_name("Author")->id;
+    const Field &pf = *db.field_by_id(price);
+    const Field &df = *db.field_by_id(date);
+    Totals t;
+    CHECK(compute_totals(db, db.record_ids(), {price, date, read}, {}, t));
+    CHECK_EQ(t.all.records, size_t(8));
+    CHECK(t.groups.empty());
+    CHECK_EQ(t.all.fields[0].count, size_t(8));
+    CHECK_EQ(total_sum_text(pf, t.all.fields[0]), std::string("5230"));
+    CHECK_EQ(total_average_text(pf, t.all.fields[0]), std::string("653.75"));
+    CHECK_EQ(total_min_text(pf, t.all.fields[0]), std::string("380"));
+    CHECK_EQ(total_max_text(pf, t.all.fields[0]), std::string("1200"));
+    CHECK_EQ(total_sum_text(df, t.all.fields[1]), std::string(""));
+    CHECK_EQ(total_min_text(df, t.all.fields[1]), std::string("1580-03-01"));
+    CHECK_EQ(total_max_text(df, t.all.fields[1]), std::string("1925-04-10"));
+    CHECK_EQ(t.all.fields[2].count, size_t(5)); // チェック済みの件数
+    CHECK_EQ(total_min_text(*db.field_by_id(read), t.all.fields[2]), std::string(""));
+    CHECK_EQ(total_max_text(*db.field_by_id(read), t.all.fields[2]), std::string(""));
+
+    // 候補の順に並び、2 つのカテゴリを持つレコードは両方に入る
+    CHECK(compute_totals(db, db.record_ids(), {price}, {genre, GroupUnit::Value}, t));
+    CHECK_EQ(group_dump(db, t, genre), std::string("Novel:5/2530 Essay:2/1800 Poetry:1/900 Children:1/520 "));
+    CHECK_EQ(t.all.records, size_t(8));
+    CHECK_EQ(total_sum_text(pf, t.all.fields[0]), std::string("5230"));
+    // 選択肢の順。値なしは最後
+    CHECK(compute_totals(db, db.record_ids(), {price}, {rating, GroupUnit::Value}, t));
+    CHECK_EQ(group_dump(db, t, rating), std::string("★★★:2/1580 ★★★★:2/1180 ★★★★★:2/970 (blank):2/1500 "));
+    CHECK(compute_totals(db, db.record_ids(), {}, {read, GroupUnit::Value}, t));
+    CHECK_EQ(group_dump(db, t, read), std::string("Yes:5 No:3 "));
+
+    // ビューの抽出結果だけを対象にする
+    CHECK(compute_totals(db, db.view_record_ids(db.views[1]), {price}, {author, GroupUnit::Value}, t));
+    CHECK_EQ(total_sum_text(pf, t.all.fields[0]), std::string("2700"));
+    CHECK_EQ(t.groups.size(), size_t(3));
+    CHECK_EQ(t.groups[0].key, std::string("Henry David Thoreau"));
+
+    // 日付の月ごと・年ごと。日付なしは最後
+    db.set_raw(*db.record_by_id(db.record_ids()[1]), date, "1903-08-20");
+    db.set_raw(*db.record_by_id(db.record_ids()[2]), date, "1903-07-31");
+    db.set_raw(*db.record_by_id(db.record_ids()[3]), date, "");
+    const std::vector<int> four(db.record_ids().begin(), db.record_ids().begin() + 4);
+    CHECK(compute_totals(db, four, {price}, {date, GroupUnit::Month}, t));
+    CHECK_EQ(group_dump(db, t, date), std::string("1903-07:1/520 1903-08:2/1230 (blank):1/900 "));
+    CHECK(compute_totals(db, four, {price}, {date, GroupUnit::Year}, t));
+    CHECK_EQ(group_dump(db, t, date), std::string("1903:3/1750 (blank):1/900 "));
+    CHECK(compute_totals(db, four, {price}, {date, GroupUnit::Value}, t));
+    CHECK_EQ(t.groups.size(), size_t(4));
+
+    // 表記の違い (大文字小文字・全角半角) は 1 つにまとめる。同じレコードは 1 回だけ数える
+    db.set_raw(*db.record_by_id(four[0]), author, "ABC");
+    db.set_raw(*db.record_by_id(four[1]), author, "abc");
+    db.set_raw(*db.record_by_id(four[2]), author, "ＡＢＣ");
+    db.set_raw(*db.record_by_id(four[3]), author, "");
+    CHECK(compute_totals(db, four, {price}, {author, GroupUnit::Value}, t));
+    CHECK_EQ(group_dump(db, t, author), std::string("ABC:3/1750 (blank):1/900 "));
+    db.set_raw(*db.record_by_id(four[0]), genre, "novel;ｎｏｖｅｌ;Zine");
+    db.set_raw(*db.record_by_id(four[3]), genre, "");
+    CHECK(compute_totals(db, four, {price}, {genre, GroupUnit::Value}, t));
+    CHECK_EQ(group_dump(db, t, genre), std::string("Novel:3/1750 Children:1/520 Zine:1/780 (blank):1/900 "));
+
+    // 小数: 二進の誤差を見せない。空の値は件数にも平均にも入れない
+    auto set_prices = [&](std::vector<std::string> v) {
+        for (size_t i = 0; i < v.size(); ++i) db.set_raw(*db.record_by_id(four[i]), price, v[i]);
+        CHECK(compute_totals(db, four, {price}, {}, t));
+    };
+    set_prices({"0.1", "0.2", "", "0.15"});
+    CHECK_EQ(t.all.records, size_t(4));
+    CHECK_EQ(t.all.fields[0].count, size_t(3));
+    CHECK_EQ(total_sum_text(pf, t.all.fields[0]), std::string("0.45"));
+    CHECK_EQ(total_average_text(pf, t.all.fields[0]), std::string("0.15"));
+    set_prices({"-5", "-7.25", "", "?"}); // 数値として読めない値は数えない
+    CHECK_EQ(t.all.fields[0].count, size_t(2));
+    CHECK_EQ(total_sum_text(pf, t.all.fields[0]), std::string("-12.25"));
+    CHECK_EQ(total_min_text(pf, t.all.fields[0]), std::string("-7.25"));
+    CHECK_EQ(total_max_text(pf, t.all.fields[0]), std::string("-5"));
+    set_prices({"1.5e-12", "1e-12", "", ""});
+    CHECK_EQ(total_sum_text(pf, t.all.fields[0]), std::string("2.5e-12"));
+    set_prices({"1e+300", "1e+300", "", ""});
+    CHECK_EQ(total_sum_text(pf, t.all.fields[0]), std::string("2e+300"));
+    db.field_by_id(price)->decimals = 1;
+    set_prices({"10", "20", "", ""});
+    CHECK_EQ(total_sum_text(pf, t.all.fields[0]), std::string("30.0"));
+    CHECK_EQ(total_average_text(pf, t.all.fields[0]), std::string("15.00"));
+    CHECK_EQ(total_max_text(pf, t.all.fields[0]), std::string("20.0"));
+    set_prices({"", "", "", ""});
+    CHECK_EQ(t.all.fields[0].count, size_t(0));
+    for (auto text : {total_sum_text, total_average_text, total_min_text, total_max_text})
+        CHECK_EQ(text(pf, t.all.fields[0]), std::string(""));
+
+    // レコードなし・ないフィールド
+    CHECK(compute_totals(db, {}, {price, 9999}, {genre, GroupUnit::Value}, t));
+    CHECK_EQ(t.all.records, size_t(0));
+    CHECK_EQ(t.field_ids.size(), size_t(1));
+    CHECK(t.groups.empty());
+}
+
+static void test_totals_large()
+{
+    // ファイルから読む (メモリに載せない) ときも同じ結果になり、途中で中断できる
+    std::string err;
+    const std::string path = temp_path();
+    Database db = make_empty_database("Totals");
+    const int name = db.fields[0].id;
+    const int amount = db.add_field("Amount", FieldType::Number).id;
+    const int n = 20000;
+    for (int i = 0; i < n; ++i) {
+        const Record &r = db.add_record();
+        db.set_raw(r, name, "g" + std::to_string(i % 7));
+        db.set_raw(r, amount, std::to_string(i) + ".01");
+    }
+    DbStorage st;
+    CHECK(st.create(path, db, FileFormat::Indexed, &err));
+    Totals t;
+    CHECK(compute_totals(db, db.record_ids(), {amount}, {name, GroupUnit::Value}, t));
+    CHECK_EQ(t.all.records, size_t(n));
+    CHECK_EQ(total_sum_text(*db.field_by_id(amount), t.all.fields[0]), std::string("199990200.00"));
+    CHECK_EQ(t.groups.size(), size_t(7));
+    size_t records = 0;
+    for (const TotalRow &g : t.groups) records += g.records;
+    CHECK_EQ(records, size_t(n));
+    CHECK(db.cached_records() <= db.cache_limit);
+
+    int calls = 0;
+    db.progress_hook = [&](uint64_t, uint64_t, bool) { return ++calls < 3; };
+    CHECK(!compute_totals(db, db.record_ids(), {amount}, {}, t));
+    CHECK(db.cancelled());
+    CHECK_EQ(t.groups.size(), size_t(7)); // 前の結果のまま
+    st.close();
+    std::remove(path.c_str());
+}
+
 int main()
 {
     test_normalize();
@@ -1666,6 +1816,8 @@ int main()
     test_trash();
     test_backup();
     test_backup_hook();
+    test_totals();
+    test_totals_large();
     test_storage_json_compat();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
